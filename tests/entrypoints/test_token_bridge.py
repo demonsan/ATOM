@@ -18,7 +18,7 @@ from atom.entrypoints.openai.protocol import (
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
 )
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
 
 
 class _Seq:
@@ -293,6 +293,19 @@ def test_a_step_rust_could_not_take_ends_its_requests_with_an_error():
     # What is still running is stopped; the finished sibling already left.
     assert sorted(bridge.engine.aborted) == sorted([b.id, c.id])
     assert bridge._seq_ids == {}
+
+
+def test_a_request_the_server_ended_fails_instead_of_finishing():
+    # A weight cache daemon's `stop` or `load`: no reply cut short as whole.
+    bridge = _bridge()
+    bridge.submit(7, [1, 2], {"n": 2, "temperature": 0.5})
+    a, b = bridge.engine.added[0]
+    a.callback(_output(a, [], finished=True, reason=SERVER_ABORT_REASON + "why"))
+    bridge._flush()
+    assert bridge.sink.failed == [([7], "why")] and bridge.sink.pushes == []
+    # Its sibling may not have reached the engine by then: stopped as well.
+    assert sorted(bridge.engine.aborted) == sorted([a.id, b.id])
+    assert bridge._seq_ids == {} and bridge.engine.io_processor.requests == {}
 
 
 # ── tool calls the OpenAI server holds to a grammar ───────────────────────

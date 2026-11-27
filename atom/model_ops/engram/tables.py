@@ -27,22 +27,35 @@ class HostEmbeddingTable:
         num_rows: int,
         head_dim: int,
         scale: torch.Tensor | None = None,
+        row_start: int | None = None,
     ):
-        if tensor.shape[0] != num_rows:
+        """`row_start`: `tensor` and `scale` are not the table but its rows
+        from there on, held in shared host memory (`host_memory.share_rows`,
+        `map_rows`); `enable_uva` of that range page-locks them where they
+        are, and only a range that is the whole table has a host gather."""
+        held = row_start is not None
+        if not held and tensor.shape[0] != num_rows:
             raise ValueError(f"table has {tensor.shape[0]} rows, expected {num_rows}")
         if tensor.shape[1] != head_dim:
             raise ValueError(
                 f"table row is {tensor.shape[1]} wide, expected {head_dim}"
             )
-        self._tensor = tensor
+        whole = not held or tensor.shape[0] == num_rows
+        self._tensor = tensor if whole else None
         self.num_rows = num_rows
         self.head_dim = head_dim
-        self._scale = scale
+        self._scale = scale if whole else None
+        self._dtype, self._quantized = tensor.dtype, scale is not None
         self.block_size = 0
-        # The page-locked row range and its rows (values, then scales), as
-        # `host_memory.pin_rows` returned them; the tensors own the memory.
+        # The row range held for the device and its rows (values, then
+        # scales): `host_memory.pin_rows`'s copy, or shared rows; the tensors
+        # own the memory. `_locked`: page-locked in this process.
         self._uva: tuple[int, int] | None = None
         self._shard: tuple[torch.Tensor, ...] = ()
+        self._locked = False
+        if held:
+            self._uva = (row_start, row_start + tensor.shape[0])
+            self._shard = (tensor,) if scale is None else (tensor, scale)
         if scale is not None:
             # gather() does `scale.to(float32)`; that decodes 2**(code-127) only
             # for a float8 E8M0 dtype. A raw uint8 exponent-code table would be
@@ -52,9 +65,9 @@ class HostEmbeddingTable:
                     f"engram block scale must be a float8 (E8M0) dtype, got "
                     f"{scale.dtype}"
                 )
-            if scale.shape[0] != num_rows:
+            if scale.shape[0] != tensor.shape[0]:
                 raise ValueError(
-                    f"scale has {scale.shape[0]} rows, expected {num_rows}"
+                    f"scale has {scale.shape[0]} rows, expected {tensor.shape[0]}"
                 )
             if head_dim % scale.shape[1]:
                 raise ValueError(
@@ -65,12 +78,55 @@ class HostEmbeddingTable:
 
     @property
     def dtype(self) -> torch.dtype:
-        return self._tensor.dtype
+        return self._dtype
 
     @property
     def quantized(self) -> bool:
         """Whether rows carry a block scale, and so need decoding after a gather."""
-        return self._scale is not None
+        return self._quantized
+
+    def load(self, index: int, rows: torch.Tensor) -> None:
+        """Another checkpoint's whole table (`index` 0: its values, 1: its
+        scales): the held range is written where it is, so the addresses a
+        kernel or a captured graph has stay valid, and what the host gather
+        reads is replaced. The caller makes sure no lookup reads meanwhile."""
+        held = None if self._uva is None else self._shard[index]
+        if held is not None:
+            host_memory.copy_rows(held, rows[slice(*self._uva)])
+        whole = self._scale if index else self._tensor
+        # The held range is the whole table: just written (by its address, a
+        # table another process sent has two tensors over the one memory).
+        if whole is None or (held is not None and whole.data_ptr() == held.data_ptr()):
+            return
+        if index:
+            self._scale = rows
+        else:
+            self._tensor = rows
+
+    @property
+    def whole(self) -> bool:
+        """Whether this is the whole table (it has a host gather), not a row
+        range alone."""
+        return self._tensor is not None
+
+    def hold_shared(self, row_start: int, row_end: int, once=None) -> bool:
+        """Keep rows `[row_start, row_end)` alone, in memory other processes
+        map (`host_memory.share_rows`, with its `once`): a process that loads
+        the table for others, which reads no row itself. False, the table as
+        it was, where they cannot be held."""
+        if self._uva is not None:  # held already: only as the same range
+            return self._uva == (row_start, row_end)
+        sources = [self._tensor[row_start:row_end]]
+        if self._quantized:
+            sources.append(self._scale[row_start:row_end])
+        held = host_memory.share_rows(sources, once)
+        if held is None:
+            return False
+        self._shard, self._uva = tuple(held), (row_start, row_end)
+        whole = row_end - row_start == self.num_rows
+        self._tensor = held[0] if whole else None
+        self._scale = held[1] if whole and self._quantized else None
+        return True
 
     def gather(
         self, row_indices: np.ndarray, out_dtype: torch.dtype = torch.float32
@@ -81,6 +137,10 @@ class HostEmbeddingTable:
         to clamp away quietly: a clamp turns a wrong table into plausible
         numbers, which is far harder to notice than an exception.
         """
+        if self._tensor is None:
+            raise RuntimeError(
+                "engram table holds a row range, not the whole table: no host gather"
+            )
         flat = np.ascontiguousarray(row_indices.reshape(-1))
         if flat.size and (flat.min() < 0 or flat.max() >= self.num_rows):
             raise IndexError(
@@ -134,12 +194,16 @@ class HostEmbeddingTable:
                 f"[0, {self.num_rows})"
             )
         if self._uva is not None:
-            if self._uva == (row_start, row_end):
-                return True
-            raise RuntimeError(
-                f"engram table already page-locks rows {list(self._uva)}; "
-                f"disable_uva() before enabling [{row_start}, {row_end})"
+            if self._uva != (row_start, row_end):
+                raise RuntimeError(
+                    f"engram table already holds rows {list(self._uva)}; "
+                    f"disable_uva() before enabling [{row_start}, {row_end})"
+                )
+            # Shared rows: page-locked where they are, by each process itself.
+            self._locked = self._locked or all(
+                host_memory.lock_rows(t) for t in self._shard
             )
+            return self._locked
         sources = [self._tensor[row_start:row_end]]
         if self._scale is not None:
             sources.append(self._scale[row_start:row_end])
@@ -148,6 +212,7 @@ class HostEmbeddingTable:
             return False
         self._shard = shard
         self._uva = (row_start, row_end)
+        self._locked = True
         return True
 
     def disable_uva(self) -> None:
@@ -158,6 +223,7 @@ class HostEmbeddingTable:
         """
         self._shard = ()
         self._uva = None
+        self._locked = False
 
     def registered_shard(self):
         """`(weight, scales, row_start, row_end)` as the UVA kernel addresses them.
@@ -167,11 +233,11 @@ class HostEmbeddingTable:
         pointer type for float8_e8m0fnu -- or, for an unquantized table, the
         weight itself, which is the argument the kernel then never reads.
         """
-        if self._uva is None:
+        if not self._locked:
             raise RuntimeError("engram UVA lookup needs enable_uva() first")
         row_start, row_end = self._uva
         weight = self._shard[0]
-        scales = weight if self._scale is None else self._shard[1].view(torch.uint8)
+        scales = weight if not self._quantized else self._shard[1].view(torch.uint8)
         return weight, scales, row_start, row_end
 
     @staticmethod

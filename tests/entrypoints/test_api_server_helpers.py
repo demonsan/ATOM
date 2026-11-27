@@ -1093,10 +1093,49 @@ def test_engine_routes_are_the_management_endpoints():
         "/kv_transfer_info",
         "/kv_event_sources",
         "/server_info",
+        "/model_weight/load",
+        "/model_weight/stop",
+        "/model_weight/restore",
+        "/model_weight/status",
         "/start_profile",
         "/stop_profile",
         "/offload/lookups",
     }
+
+
+def test_model_weight_routes_answer_what_the_launchs_daemon_says(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from atom.model_loader.weight_cache import session
+
+    asked = []
+
+    def change_weights(cmd, model=None, said=None):
+        if said is not None:  # what the daemon answers a `restore` with
+            said.update(undone=["EPLB"], storages_differed=0, bytes_rewritten=0)
+        asked.append(model)
+        return []
+
+    monkeypatch.setattr(session, "change_weights", change_weights)
+    client = TestClient(api_server.app)
+    reply = client.post("/model_weight/restore").json()
+    assert reply["success"] and reply["undone"] == ["EPLB"]
+    assert (reply["storages_differed"], reply["bytes_rewritten"]) == (0, 0)
+    del asked[:]
+    # Not a body that names a checkpoint: refused in the routes' own form.
+    for body in (b"not json", b"[]", b'{"model_path": 3}'):
+        reply = client.post("/model_weight/load", content=body)
+        assert reply.status_code == 400 and reply.json()["success"] is False
+    assert not asked
+    reply = client.post("/model_weight/load", json={"model_path": "/b"})
+    assert reply.status_code == 200 and reply.json()["success"] and asked == ["/b"]
+    # A daemon that has gone is no server error of this route's.
+    gone = {"error": "the daemon does not answer: FileNotFoundError()"}
+    monkeypatch.setattr(session, "weights_status", lambda: gone)
+    reply = client.get("/model_weight/status")
+    assert reply.status_code == 503 and reply.json() == gone
+    monkeypatch.setattr(session, "weights_status", lambda: None)
+    assert client.get("/model_weight/status").status_code == 404
 
 
 _APPLIED = {"applied": True, "enabled": False}

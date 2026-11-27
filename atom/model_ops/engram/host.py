@@ -21,6 +21,7 @@ import torch
 
 from atom.distributed.group_agreement import group_agree
 from atom.model_ops.engram import host_memory
+from atom.model_ops.engram.mapping import shard_heads, shard_rows
 from atom.model_ops.engram.tables import HostEmbeddingTable
 from atom.utils import CpuGpuBuffer, envs
 
@@ -421,9 +422,9 @@ class EngramHost:
             )
             return False
         self._tp_group = group if shards > 1 else None
-        per = -(-num_hash_heads // shards)
-        self.head_start = group.rank_in_group * per
-        self.local_heads = min(per, max(0, num_hash_heads - self.head_start))
+        self.head_start, self.local_heads = shard_heads(
+            num_hash_heads, shards, group.rank_in_group
+        )
         self.total_heads = num_hash_heads
         # DP attention: a one-GPU TP group per DP rank, each holding every
         # head -- the same tables on every rank of the node
@@ -464,12 +465,11 @@ class EngramHost:
             logger.info("engram: UVA shard is empty on this rank")
             return 0
         mapping = prefetcher._hash_mapping
-        last = self.head_start + self.local_heads - 1
         pinned = 0
         for layer_id, table in prefetcher._tables.items():
-            offsets = mapping.head_offsets[layer_id]
-            row_start = int(offsets[self.head_start])
-            row_end = int(offsets[last]) + int(mapping.head_vocab_sizes[layer_id][last])
+            row_start, row_end = shard_rows(
+                mapping.head_vocab_sizes[layer_id], self.head_start, self.local_heads
+            )
             try:
                 ok = table.enable_uva(row_start, row_end, share=self._node_share)
             except host_memory.SharedTablesError:
@@ -549,7 +549,6 @@ class EngramHost:
     def shutdown(self):
         if self._copy_pending:
             self.copy_done.synchronize()
-        # Ahead of the mappings these pages belong to, which is the order
-        # `from_checkpoint`'s ExitStack unwinds in.
+        # Ahead of the mappings these pages were copied from.
         self._release_shard()
         self.prefetcher.shutdown()

@@ -1038,7 +1038,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # --- Model Loading ---
     # Weight cache (docs/environment_variables.md): off, server or daemon.
     "ATOM_PRELOAD": _preload_mode,
-    # The launch's name, set by its API server for its own processes.
+    # The launch's name, set by its main process for its own processes.
     "ATOM_PRELOAD_LAUNCH": lambda: os.getenv("ATOM_PRELOAD_LAUNCH"),
     "ATOM_DISABLE_MMAP": lambda: (
         os.getenv("ATOM_DISABLE_MMAP", "false").lower() == "true"

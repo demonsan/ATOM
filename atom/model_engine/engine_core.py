@@ -543,6 +543,11 @@ class EngineCore:
     def resume_generation(self) -> None:
         self._generation_paused = False
 
+    def hold_round(self) -> None:
+        """One round of a held engine's loop, for a utility command that
+        waits meanwhile for what its runners do with other engines'."""
+        time.sleep(HELD_POLL_S)
+
     def prepare_weight_sync(self, deadline: float) -> None:
         """Get ready for a weight sync's first update, or raise.
 
@@ -590,6 +595,21 @@ class EngineCore:
         # a prefill scheduler has no preempt_running.
         if scheduler.can_recompute_prompts:
             scheduler.preempt_running()
+
+    def abort_requests(self, reason: str, deadline: float) -> tuple[int, int]:
+        """End every request this engine has as ``reason``: (how many ran,
+        how many waited). Raises, ending none, where what runs cannot be
+        preempted (``prepare_kv_change``)."""
+        scheduler = self.scheduler
+        running = len(scheduler.running)
+        self.prepare_kv_change(weights=False, deadline=deadline)
+        ended = scheduler.abort_waiting(reason)
+        rejected = scheduler.take_rejected()
+        if rejected:
+            # A held engine runs no step to hand them out: answered from here.
+            self._release_request_resources(rejected)
+            self.output_queue.put_nowait(rejected)
+        return running, ended - running
 
     def busy_loop(self):
         shutdown = False
@@ -1227,6 +1247,12 @@ class DPEngineCoreProc(EngineCore):
         super().exit()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+
+    def hold_round(self) -> None:
+        # A peer reads its utility command only after the state sync it is
+        # in, which waits for this rank's.
+        self._sync_dp_state(False, False, True)
+        super().hold_round()
 
     def busy_loop(self):
         shutdown = False

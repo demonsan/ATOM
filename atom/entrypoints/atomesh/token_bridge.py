@@ -57,6 +57,7 @@ from atom.entrypoints.openai.tool_parser.registry import (
     required_call_channel,
     resolve_tool_call_parser,
 )
+from atom.model_engine.request import server_abort
 from atom.structured_output.validation import tool_call_grammar_format
 from atom.utils import envs
 
@@ -253,6 +254,12 @@ class TokenBridge:
         local = self._local
 
         def record(request_output: Any) -> None:
+            why = server_abort(request_output.finish_reason)
+            if why is not None:
+                # A failure, not a finish: what the client has is not whole.
+                self.sink.fail([key], why)
+                self.abort([key])  # a sibling the engine had not taken in yet
+                return
             pending = getattr(local, "pending", None)
             if pending is None:
                 pending = local.pending = []
