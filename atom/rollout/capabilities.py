@@ -11,6 +11,7 @@ useful failure.
 
 import logging
 
+from atom.extensions import rpc
 from atom.model_engine.capabilities import (
     COLLECTIVE_RPC_PROTOCOL_VERSION,
     RDMA_WEIGHT_RECEIVE_FEATURE,
@@ -36,9 +37,12 @@ class CapabilityProviderMixin:
         # advertise every private helper, turn any refactor into a capability
         # change, and offer methods that are not safe to call from outside.
         methods = sorted(
-            name
-            for name in COLLECTIVE_RPC_METHODS
-            if callable(getattr(self, name, None))
+            [
+                name
+                for name in COLLECTIVE_RPC_METHODS
+                if callable(getattr(self, name, None))
+            ]
+            + list(rpc.rpc_names())
         )
 
         features = set()
