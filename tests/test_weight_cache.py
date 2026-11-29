@@ -2000,3 +2000,28 @@ def test_a_server_learns_what_its_daemon_holds_beside_the_weights(loop, client):
     loop.probes = [(True, [])]
     assert isinstance(_from_cache(client), _Model)
     assert client.daemon_load_extra() == 7 << 20
+
+
+def test_a_plugins_model_classes_are_in_the_key_and_only_then(tmp_path):
+    from atom.extensions import models
+
+    models._reset_for_testing()
+
+    def config(arch):
+        return _key_config(
+            tmp_path,
+            hf_config=SimpleNamespace(to_dict=dict, architectures=[arch]),
+        )
+
+    try:
+        native = key.compute_key(config("Toy"), 0)
+        assert "model_classes" not in native  # the key is what it was
+        models.add_model("Toy", "pkg.A", owner="p")
+        a = key.compute_key(config("Toy"), 0)
+        assert a["model_classes"] == {"target": "pkg.A"}
+        assert key._diff_key(native, a) == [
+            "model_classes: daemon=<missing> client={'target': 'pkg.A'}"
+        ]
+        assert "model_classes" not in key.compute_key(config("Other"), 0)
+    finally:
+        models._reset_for_testing()

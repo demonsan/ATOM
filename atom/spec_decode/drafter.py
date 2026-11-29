@@ -16,6 +16,7 @@ from atom.distributed.pcp_utils import (
     pcp_allgather_rerange_many,
     pcp_pad_len,
 )
+from atom.extensions import models as plugin_models
 from atom.model_loader.loader import load_model
 from atom.models.utils import PPMissingLayer
 from atom.spec_decode.draft_graph import DraftGraph
@@ -305,9 +306,12 @@ class Drafter(abc.ABC):
 
         # Flavor-specific draft-model construction (plain MTP / eagle3 / DSpark).
         draft_hf = self.speculative_config.draft_model_hf_config
-        model_class = resolve_obj_by_qualname(
-            support_draft_model_arch_dict[draft_hf.architectures[0]]
+        draft_arch = draft_hf.architectures[0]
+        model_class = plugin_models.resolve_draft_model_class(
+            draft_arch, support_draft_model_arch_dict[draft_arch], self.config
         )
+        if not isinstance(model_class, type):
+            model_class = resolve_obj_by_qualname(model_class)
         self.model = self._build_draft_model(model_class)
 
         # Drafter-owned aux capture state (armed by arm_aux_capture).

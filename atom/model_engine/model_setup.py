@@ -17,10 +17,12 @@ import torch
 from aiter.dist.utils import get_distributed_init_method
 from torch import nn
 
+from atom import extensions
 from atom.config import Config, local_device_index, set_current_atom_config
 from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.distributed.simulated_tp import apply_simulated_tp, reject_simulated_tp
 from atom.distributed.ulysses_sp import check_aiter_sp_api, sp_is_enabled
+from atom.extensions import models as plugin_models
 from atom.model_engine.tp_multinode import managed_store_client
 from atom.model_loader.loader import load_model
 from atom.models.registry import support_model_arch_dict
@@ -128,10 +130,15 @@ def get_model(config: Config, device: torch.device, load: ModelLoader) -> nn.Mod
     """This rank's model, after ``init_model_env``: ``load`` builds it and
     gets its weights (``build_model`` then ``load_weights``, or a builder
     whose weights come later). Leaves the config's dtype as the default."""
+    extensions.emit("pre_get_model", config)
     torch.set_default_dtype(config.torch_dtype)
-    model_class = resolve_obj_by_qualname(
-        support_model_arch_dict[config.hf_config.architectures[0]]
+    arch = config.hf_config.architectures[0]
+    # A plugin's class when one is registered for `arch` and chosen for this launch.
+    model_class = plugin_models.resolve_model_class(
+        arch, support_model_arch_dict[arch], config
     )
+    if not isinstance(model_class, type):
+        model_class = resolve_obj_by_qualname(model_class)
     # The model construction depends on quant_config,
     # so we must complete the remapping for layers before constructing the model.
     config.quant_config.remap_layer_name(
@@ -146,6 +153,7 @@ def get_model(config: Config, device: torch.device, load: ModelLoader) -> nn.Mod
 
 def build_model(config: Config, model_class: type, device: torch.device) -> nn.Module:
     """Construct the model on ``device``, without its weights."""
+    extensions.emit("pre_model_build", config, model_class)
     torch.set_default_device(device)
     try:
         return model_class(config)

@@ -16,6 +16,7 @@ import os
 
 from torch import nn
 
+from atom.extensions import models as plugin_models
 from atom.model_loader.weight_cache.values import _fp, _json
 from atom.model_loader.weight_iterator import _MAX_SAFETENSORS_HEADER_BYTES
 from atom.model_loader.weight_utils import local_model_dir
@@ -142,7 +143,7 @@ def compute_key(config, rank: int) -> dict:
     pc = config.parallel_config
     spec = config.speculative_config
     quant = config.quant_config
-    return {
+    key = {
         "checkpoint": _checkpoint_digest(local_model_dir(config.model)),
         # The daemon holds this drafter's weights too.
         "draft": (
@@ -171,6 +172,12 @@ def compute_key(config, rank: int) -> dict:
         "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
     }
+    # The classes a plugin builds in place of ATOM's fill the loaded modules;
+    # absent (the key unchanged) when ATOM builds its own.
+    classes = plugin_models.model_classes_key(config)
+    if classes:
+        key["model_classes"] = classes
+    return key
 
 
 def _diff_key(daemon: dict, client: dict, prefix: str = "") -> list[str]:
