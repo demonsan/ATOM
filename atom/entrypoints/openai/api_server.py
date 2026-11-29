@@ -44,8 +44,9 @@ from pydantic import ValidationError
 from starlette.requests import ClientDisconnect
 from transformers import AutoProcessor, AutoTokenizer
 
-from atom import SamplingParams
+from atom import SamplingParams, extensions
 from atom.entrypoints.chat_utils import has_multimodal_content, parse_chat_messages
+from atom.extensions import routes
 from atom.kv_transfer.disaggregation.chunked_prefill import chunked_topology_supported
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
@@ -4202,6 +4203,9 @@ def main():
 
     engine = engine_args.create_engine(tokenizer=tokenizer)
     _setup_stream_dispatch(args)
+    # The routers plugins registered (ATOM_PLUGINS), with the engine they reach.
+    app.state.engine = engine
+    routes.mount_routers(app, _ENGINE_ROUTES)
 
     # Wire the batched stream-flush hook: per-seq stream callbacks only buffer
     # their chunks into a thread-local; the engine core manager's output thread
@@ -4491,12 +4495,15 @@ def _frontend_worker_main(args, config, info, parent_pid) -> None:
     )
 
     watch_parent(parent_pid)
+    extensions.load_plugins("api_server")  # spawned: loads the plugins itself
     _frontend_hub_uds = info["admin_uds"]
     _frontend_stats = (info["stats"], info["index"])
     _setup_frontend(args)
     _setup_reasoning_and_tools(args)
     engine = FrontendEngine(config, tokenizer, info)
     _setup_stream_dispatch(args)
+    app.state.engine = engine
+    routes.mount_routers(app, _ENGINE_ROUTES)
     engine.core_mgr._flush_stream_batch_fn = flush_stream_batch
     listener = bind_shared_listener(args.host, args.server_port)
     engine.core_mgr.announce_ready()

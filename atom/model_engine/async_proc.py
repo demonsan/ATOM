@@ -13,6 +13,7 @@ This module provides:
   from all workers.
 """
 
+import functools
 import logging
 import multiprocessing
 import pickle
@@ -30,6 +31,7 @@ import zmq.asyncio
 from aiter.dist.shm_broadcast import MessageQueue
 
 from atom.config import local_device_index
+from atom.extensions import rpc
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
@@ -396,6 +398,13 @@ class AsyncIOProc:
                 f"cannot look up {func_name!r} on {type(runner).__name__}: "
                 f"{type(exc).__name__}: {exc}",
             )
+        if (
+            func is None
+            and rpc.is_plugin_rpc_name(func_name)
+            and rpc.rpc_function(func_name) is not None
+        ):
+            # A plugin's function, run with this runner as its first argument.
+            func = functools.partial(rpc.call_rpc, func_name, runner)
         if func is None:
             return self._failure(
                 payload, f"{type(runner).__name__} has no method {func_name!r}"
@@ -793,10 +802,15 @@ class AsyncIOProcManager:
         # utility command carried.
         timeout = checked_timeout(timeout)
         if not allow_utility_managed:
-            if func_name not in self._PUBLIC_RPC_METHODS:
+            # A dotted name is a plugin's: the engine core loads no plugin, so
+            # the worker, which does, decides whether the function exists.
+            if func_name not in self._PUBLIC_RPC_METHODS and not (
+                rpc.is_plugin_rpc_name(func_name)
+            ):
                 raise ValueError(
                     f"{self.label}: {func_name!r} is not open to collective_rpc, "
-                    f"which runs only {sorted(self._PUBLIC_RPC_METHODS)}"
+                    f"which runs only {sorted(self._PUBLIC_RPC_METHODS)} and the "
+                    "dotted names of plugins"
                 )
         elif func_name in self._PROTOCOL_RPC_NAMES:
             # Each would break the protocol this path goes around. The workers'
