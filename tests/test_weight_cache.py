@@ -101,7 +101,9 @@ def _key_config(tmp_path, **settings):
         **{
             **listed,
             "model": str(tmp_path),
-            "hf_config": SimpleNamespace(to_dict=lambda: {"hidden_size": 8}),
+            "hf_config": SimpleNamespace(
+                to_dict=lambda: {"hidden_size": 8}, architectures=["ToyForCausalLM"]
+            ),
             "parallel_config": SimpleNamespace(
                 data_parallel_size=1, data_parallel_rank=0
             ),
@@ -152,6 +154,51 @@ def test_a_setting_of_a_sub_config_is_in_the_key(tmp_path, monkeypatch):
     )
     name = "options.dcp_config.enable_project_before_merge"
     assert key._diff_key(off, on) == [f"{name}: daemon=False client=True"]
+
+
+def test_an_implementation_swapped_in_the_tables_changes_the_key(tmp_path, monkeypatch):
+    from atom.models import registry
+
+    config = _key_config(tmp_path)
+    arch = config.hf_config.architectures[0]
+    monkeypatch.setitem(registry.support_model_arch_dict, arch, "pkg.Model")
+    native = key.compute_key(config, 0)
+    assert native["implementations"] == {"model": "pkg.Model", "installer": None}
+
+    monkeypatch.setitem(registry.support_model_arch_dict, arch, "plugin.Model")
+    model = key.compute_key(config, 0)
+    monkeypatch.setitem(registry.mono_decode_installers, arch, "plugin.install")
+    installer = key.compute_key(config, 0)
+
+    # The daemon holds weights loaded into one class: another never takes them.
+    assert len({str(k) for k in (native, model, installer)}) == 3
+    assert key._diff_key(native, model) == [
+        "implementations.model: daemon=pkg.Model client=plugin.Model"
+    ]
+
+
+def test_the_drafts_class_is_in_the_key(tmp_path, monkeypatch):
+    # The real table is in a module that needs AITER; a stand-in with its name.
+    table = {"ToyMTPModel": "a.Draft"}
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.spec_decode.drafter",
+        types.SimpleNamespace(support_draft_model_arch_dict=table),
+    )
+    config = _key_config(
+        tmp_path,
+        speculative_config=SimpleNamespace(
+            method="mtp",
+            model=None,
+            draft_model_hf_config=SimpleNamespace(architectures=["ToyMTPModel"]),
+        ),
+    )
+    before = key.compute_key(config, 0)
+    table["ToyMTPModel"] = "b.Draft"
+
+    assert key._diff_key(before, key.compute_key(config, 0)) == [
+        "implementations.draft: daemon=a.Draft client=b.Draft"
+    ]
 
 
 def test_the_daemons_key_names_the_files_it_found_before_loading(tmp_path, monkeypatch):
