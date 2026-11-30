@@ -84,6 +84,36 @@ def release_cudagraphs(runner) -> None:
     _warn_if_recapture_will_fault(runner)
 
 
+def recapture_cudagraphs(runner):
+    """Record again the graphs `release_cudagraphs` dropped, over the weights and
+    KV pool *runner* holds now; returns what ``capture_cudagraph`` returns.
+
+    Raises when the capture fails, with the graphs still released (the runner
+    serves eagerly); what to do about that is the caller's: a wake pins the
+    runner to eager, `ModelRunner.rebuild_cudagraphs` reports it.
+    """
+    result = runner.capture_cudagraph()
+    runner._graphs_released_for_sleep = False
+    # Absent when only the token-graph store had anything in it.
+    if hasattr(runner, "_graphs_backup_keys"):
+        del runner._graphs_backup_keys
+    return result
+
+
+def rebuild_cudagraphs(runner) -> dict:
+    """`release_cudagraphs`, then `recapture_cudagraphs`, in one step, over the weights
+    and KV pool *runner* holds now: ``ModelRunner.rebuild_cudagraphs``. Plain data."""
+    if runner.enforce_eager:
+        return {"rebuilt": False}
+    release_cudagraphs(runner)
+    seconds, capture_sizes, _ = recapture_cudagraphs(runner)
+    return {
+        "rebuilt": True,
+        "capture_sizes": [int(s) for s in capture_sizes],
+        "seconds": float(seconds),
+    }
+
+
 def _release_draft_graphs(runner) -> bool:
     """The drafter's recordings, one per captured batch.
 
@@ -417,11 +447,7 @@ class MemoryManagerMixin:
             return
         logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
         try:
-            self.capture_cudagraph()
-            self._graphs_released_for_sleep = False
-            # Absent when only the token-graph store had anything in it.
-            if hasattr(self, "_graphs_backup_keys"):
-                del self._graphs_backup_keys
+            recapture_cudagraphs(self)
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except Exception:
             logger.exception(f"{self.label}: CUDA graph recapture failed")
