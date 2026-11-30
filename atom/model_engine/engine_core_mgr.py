@@ -14,7 +14,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from threading import Event, Lock, RLock, Thread, local
 from typing import Any
@@ -77,6 +77,9 @@ from atom.utils import (
 )
 
 logger = logging.getLogger("atom")
+
+# Held while a dp_sync call is sent to the engines (`CoreManager.collective_rpc`).
+_DP_SYNC_SEND_ORDER = Lock()
 _WEIGHT_SYNC_FINISH_TIMEOUT_S = 30.0
 # Only the sync that owns them sends these. A FINISH unfences every engine,
 # and a DISCARD aborts whichever sync is between its buckets.
@@ -2159,8 +2162,18 @@ class CoreManager:
         kwargs: dict | None = None,
         barrier: bool = False,
         timeout: float = 300.0,
+        dp_sync: bool = False,
     ) -> list[RpcResult]:
         """Run *method* on every DP engine's every TP runner.
+
+        ``dp_sync=True``: the engines of a DP group run it in the same round of
+        their busy loops, after every one of them has it, so *method* may run a
+        collective across the DP engines (a graph recording over a DP-attention
+        or expert-parallel model, a group the engines join together). Without it each
+        engine runs the call when its own loop gets to it, and such a collective
+        deadlocks against the engines' own. Calls with ``dp_sync`` run in the order
+        they were made; a DP engine that does not have the command by the deadline
+        fails it on every engine, none having run it.
 
         Returns replies in DP-major then TP-rank order. Every rank is
         represented: a DP engine that did not answer in time contributes one
@@ -2187,16 +2200,20 @@ class CoreManager:
         worker_deadline = time.time() + engine_budget(timeout)
 
         with self._rpc_router.register(request_id) as replies:
-            self.broadcast_utility_command(
-                COLLECTIVE_RPC_CMD,
-                request_id=request_id,
-                method=method,
-                args=tuple(args),
-                kwargs=dict(kwargs or {}),
-                barrier=bool(barrier),
-                timeout=engine_budget(timeout),
-                deadline=worker_deadline,
-            )
+            # The engines run dp_sync calls together, so each must hold the same one
+            # first: one call at a time reaches all of them.
+            with _DP_SYNC_SEND_ORDER if dp_sync else nullcontext():
+                self.broadcast_utility_command(
+                    COLLECTIVE_RPC_CMD,
+                    request_id=request_id,
+                    method=method,
+                    args=tuple(args),
+                    kwargs=dict(kwargs or {}),
+                    barrier=bool(barrier),
+                    dp_sync=bool(dp_sync),
+                    timeout=engine_budget(timeout),
+                    deadline=worker_deadline,
+                )
             by_dp_rank: dict[int, dict] = {}
             while len(by_dp_rank) < engine_count:
                 remaining = deadline - time.monotonic()
