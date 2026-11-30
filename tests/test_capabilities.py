@@ -283,3 +283,7 @@ def test_negotiation_types_import_without_aiter():
     for name in ("atom.model_engine.capabilities", "atom.rollout.capabilities"):
         assert name in sys.modules
         assert not hasattr(sys.modules[name], "MessageQueue")
+
+
+def test_model_rpc_is_reported_as_a_feature():
+    assert "model_rpc" in _Runner().get_worker_capabilities()["features"]
