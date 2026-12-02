@@ -5,6 +5,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from atom.config import Config
 
 
@@ -70,3 +72,81 @@ def test_hash_ignores_settings_that_stay_out_of_the_graph():
 
 def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
+
+
+# -- extensions ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_extension_state(monkeypatch):
+    from atom import extensions
+
+    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_factors", {})
+    monkeypatch.setattr(extensions, "_keyed", set())
+    return extensions
+
+
+def _hashed_factors(monkeypatch, **overrides):
+    """The factors list `compute_hash` hashes (its md5 input)."""
+    import hashlib
+
+    seen = []
+    real = hashlib.md5
+
+    def spy(data, **kwargs):
+        seen.append(data.decode())
+        return real(data, **kwargs)
+
+    monkeypatch.setattr(hashlib, "md5", spy)
+    _hash(**overrides)
+    return seen[-1]
+
+
+def test_a_run_without_extensions_adds_nothing_to_the_hash(
+    monkeypatch, no_extension_state
+):
+    assert "extensions" not in _hashed_factors(monkeypatch)
+
+
+def test_hash_follows_the_loaded_extensions_and_their_factors(
+    monkeypatch, no_extension_state
+):
+    extensions = no_extension_state
+    base = _hash()
+    extensions._loaded["ext"] = "1.0"
+    assert "extensions" in _hashed_factors(monkeypatch)
+    with_ext = _hash()
+    assert with_ext != base
+    extensions._loaded["ext"] = "1.1"  # another version of it
+    assert _hash() not in (base, with_ext)
+    extensions._loaded["ext"] = "1.0"
+    extensions._factors["ext"] = ("recipe-a", extensions.SCOPES)  # as set_cache_factor
+    a = _hash()
+    assert a not in (base, with_ext)
+    extensions._factors["ext"] = ("recipe-b", extensions.SCOPES)
+    assert _hash() not in (base, with_ext, a)
+
+
+def test_a_factor_alone_changes_the_hash(no_extension_state):
+    base = _hash()
+    no_extension_state._factors["ext"] = ("recipe-a", ("compile", "weights"))
+    assert _hash() != base
+
+
+def test_a_compile_factor_changes_the_hash_and_a_weights_factor_does_not(
+    no_extension_state,
+):
+    extensions = no_extension_state
+    base = _hash()
+    extensions._factors["graph"] = ("g1", ("compile",))
+    compiled = _hash()
+    assert compiled != base
+    extensions._factors["graph"] = ("g2", ("compile",))
+    assert _hash() not in (base, compiled)
+
+    extensions._factors.clear()
+    extensions._factors["model"] = ("m1", ("weights",))
+    assert (
+        _hash() == base
+    ), "a recipe that only changes the weights leaves the graph key"
