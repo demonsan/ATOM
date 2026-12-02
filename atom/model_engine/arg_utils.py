@@ -188,6 +188,7 @@ class EngineArgs:
     spec_decode_kv_cache_dtype: str | None = None
     mark_trace: bool = False
     enable_rapidserve: bool = False
+    enable_sleep_mode: bool = False
     encoder_only: bool = False
     disagg_prefill_max_num_seqs: int | None = None
     disagg_constrained: bool = False
@@ -833,6 +834,15 @@ class EngineArgs:
             help="Enable graph_marker nodes for tracing/profile instrumentation.",
         )
         parser.add_argument(
+            "--enable-sleep-mode",
+            action="store_true",
+            help="Run the serving model runner with memory release / resume, so "
+            "AsyncLLMEngine.sleep(level=1) / wake_up() work on it (release the KV pool "
+            "and bring it back). Unlike the RL runner AsyncLLMEngine uses by default, "
+            "it takes no weight sync, so it cannot sleep the weights (level 2), and it "
+            "leaves V4.1 mono decode on. Not with RapidServe or weight sync.",
+        )
+        parser.add_argument(
             "--enable-rapidserve",
             action="store_true",
             help="Enable intra-GPU prefill/decode disaggregation. "
@@ -1148,4 +1158,11 @@ class EngineArgs:
             from atom.model_engine.tp_multinode import serve_remote_tp_ranks
 
             raise SystemExit(serve_remote_tp_ranks(self))
+        if self.enable_sleep_mode:
+            # The engine whose methods are sleep / wake_up (and pause / resume).
+            from atom.rollout.async_engine import AsyncLLMEngine
+
+            return AsyncLLMEngine(
+                self.model, tokenizer=tokenizer, **self._get_engine_kwargs()
+            )
         return LLMEngine(self.model, tokenizer=tokenizer, **self._get_engine_kwargs())
