@@ -46,6 +46,8 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
+# What `CoreManager.pause_generation(mode="wait")` polls: has the engine nothing left to wait for.
+PAUSE_DRAINED_CMD = "pause_drained"
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -215,6 +217,7 @@ class EngineUtilityHandler:
         COLLECTIVE_RPC_CMD: "_handle_collective_rpc",
         PAUSE_GENERATION_CMD: "_handle_pause_generation",
         RESUME_GENERATION_CMD: "_handle_resume_generation",
+        PAUSE_DRAINED_CMD: "_handle_pause_drained",
     }
 
     def __init__(
@@ -993,20 +996,20 @@ class EngineUtilityHandler:
         self.runner_mgr.call_func("release_constraints", args["request_ids"])
 
     def _handle_pause_generation(self, args: dict) -> dict:
-        """Schedule nothing until ``resume_generation``.
+        """Hold the engine until ``resume_generation``.
 
-        What is running waits. A weight update in between preempts it (see
-        ``EngineCore.prepare_kv_change``), and once resumed it recomputes its
-        context on the new weights, keeping the tokens and logprobs it has.
+        ``mode="keep"``: schedule nothing now. What is running waits. A weight update
+        in between preempts it (see ``EngineCore.prepare_kv_change``), and once
+        resumed it recomputes its context on the new weights, keeping the tokens
+        and logprobs it has. ``mode="wait"``: the scheduler stops admitting requests
+        that have not started and lets the rest finish (see ``PAUSE_DRAINED_CMD``).
         """
         args = args if isinstance(args, dict) else {}
         try:
-            mode = args.get("mode", "keep")
-            if mode != "keep":
-                raise ValueError(f"unsupported pause mode {mode!r}; only 'keep'")
             self.engine.pause_generation(
-                deadline=time.monotonic()
-                + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
+                time.monotonic() + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S),
+                mode=args.get("mode", "keep"),
+                pause_id=args.get("pause_id"),
             )
             reply = {"cmd": PAUSE_GENERATION_CMD}
             logger.info(f"{self.label}: generation paused")
@@ -1017,10 +1020,20 @@ class EngineUtilityHandler:
         return reply
 
     def _handle_resume_generation(self, args: dict) -> dict:
-        """Let scheduling go on after ``pause_generation``."""
-        self.engine.resume_generation()
-        reply = {"cmd": RESUME_GENERATION_CMD}
-        logger.info(f"{self.label}: generation resumed")
+        """Let scheduling go on after ``pause_generation`` (of the same pause id)."""
+        args = args if isinstance(args, dict) else {}
+        try:
+            self.engine.resume_generation(args.get("pause_id"))
+            reply = {"cmd": RESUME_GENERATION_CMD}
+            logger.info(f"{self.label}: generation resumed")
+        except RuntimeError as exc:
+            reply = self._error_reply(RESUME_GENERATION_CMD, exc)
+            logger.warning(f"{self.label}: resume_generation refused: {reply['error']}")
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_pause_drained(self, args: dict) -> dict:
+        reply = {"cmd": PAUSE_DRAINED_CMD, "drained": self.engine.is_drained()}
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
