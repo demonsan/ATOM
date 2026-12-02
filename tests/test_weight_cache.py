@@ -1873,7 +1873,7 @@ def test_a_launch_that_cannot_be_recorded_goes_without_the_cache(
         raise PermissionError("not this user's directory")
 
     monkeypatch.setattr(preload, "socket_dir", taken)
-    monkeypatch.setenv(preload._LAUNCH_ENV, preload.record_launch("m", {"tp": 2}))  # the server starts all the same
+    assert preload.record_launch("m", {"tp": 2}) is None  # the server starts all the same
     assert not preload.launch_recorded()
 
 
@@ -2872,7 +2872,7 @@ def test_what_a_launch_decided_reaches_its_ranks(cache_dir, monkeypatch):
     preload.write_session(found)
     assert preload.read_session() == found
     # A launch that goes without the cache after all: its ranks find none.
-    preload._off("the weight cache does not support EPLB")
+    session._off("the weight cache does not support EPLB")
     assert preload.read_session() is None
 
 
