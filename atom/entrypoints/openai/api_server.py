@@ -47,7 +47,7 @@ from pydantic import ValidationError
 from starlette.requests import ClientDisconnect
 from transformers import AutoProcessor, AutoTokenizer
 
-from atom import SamplingParams
+from atom import SamplingParams, extensions
 from atom.entrypoints.chat_utils import has_multimodal_content, parse_chat_messages
 from atom.kv_transfer.disaggregation.chunked_prefill import chunked_topology_supported
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
@@ -4504,6 +4504,8 @@ def main():
 
         record_launch()  # the runners start a daemon with it
 
+    # The extensions (ATOM_EXTENSIONS) this process serves: their routes join `app`.
+    extensions.load_extensions()
     _setup_frontend(args)
     if args.grpc_port is not None:
         from atom.entrypoints.grpc.server import startup_refusal
@@ -4841,6 +4843,7 @@ def _frontend_worker_main(args, config, info, parent_pid) -> None:
     )
 
     watch_parent(parent_pid)
+    extensions.load_extensions()  # spawned: loads the extensions itself
     _frontend_hub_uds = info["admin_uds"]
     _frontend_stats = (info["stats"], info["index"])
     _setup_frontend(args)
