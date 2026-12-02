@@ -37,12 +37,15 @@ class AsyncLLMEngine(LLMEngine):
 
     def __init__(self, model, **kwargs):
         # Inject RLHFModelRunner so that EngineCore creates runners with
-        # weight sync + memory lifecycle extensions.
-        kwargs.setdefault(
-            "runner_qualname",
-            "atom.rollout.model_runner_ext.RLHFModelRunner",
-        )
-        kwargs.setdefault("weight_sync_runner", True)
+        # weight sync + memory lifecycle extensions. enable_sleep_mode asks for the
+        # memory lifecycle alone (Config selects `SleepModelRunner`): no weight
+        # sync, and the serving path's mono decode stays on.
+        if not kwargs.get("enable_sleep_mode"):
+            kwargs.setdefault(
+                "runner_qualname",
+                "atom.rollout.model_runner_ext.RLHFModelRunner",
+            )
+            kwargs.setdefault("weight_sync_runner", True)
         super().__init__(model, **kwargs)
 
     def collective_rpc(
@@ -133,7 +136,15 @@ class AsyncLLMEngine(LLMEngine):
 
         Args:
             level: 1 = release KV cache only, 2 = release KV cache + weights
+                (not with ``enable_sleep_mode``: released weights come back as empty
+                placeholders that only a weight sync fills, and that runner has none)
         """
+        if level >= 2 and self.config.enable_sleep_mode:
+            raise ValueError(
+                "sleep(level=2) discards the weights and only a weight sync brings "
+                "them back; enable_sleep_mode has no weight sync. Use level 1 (the KV "
+                "pool), or the RL runner (no enable_sleep_mode)"
+            )
         logger.info(f"AsyncLLMEngine sleep: level={level}")
 
         if level >= 1:

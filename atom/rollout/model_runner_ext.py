@@ -12,6 +12,7 @@ import torch
 from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 
 from atom.distributed.pp_comm import init_pp_aware_dist_env
+from atom.model_engine.collective_rpc import MemoryReleaseRefused
 from atom.model_engine.model_runner import ModelRunner
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput
 from atom.rollout.capabilities import CapabilityProviderMixin
@@ -21,6 +22,37 @@ from atom.rollout.weight_updater import WeightUpdaterMixin
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
+
+
+class SleepModelRunner(ModelRunner, MemoryManagerMixin):
+    """The serving ModelRunner that can release and resume its memory.
+
+    What `Config.enable_sleep_mode` selects: `AsyncLLMEngine.sleep` / `wake_up` run
+    `release_memory` / `resume_memory` / `clear_kv_cache` on every runner, and those
+    are `MemoryManagerMixin`'s. It is not `RLHFModelRunner`: no weight updater (the
+    mono decode path refuses a runner that has one), no DP isolation (a wake across
+    DP engines needs the real EP / DP groups), no vocabulary mask. A step costs what
+    the base runner's does; the mixin adds methods, not per-step work.
+    """
+
+    def __init__(self, rank: int, config):
+        self._init_memory_manager()
+        # Set by the load when a weight-cache daemon's weights are mapped
+        # (`ModelRunner._build_and_load_model`).
+        self._weights_held_by_daemon = False
+        super().__init__(rank, config)
+
+    def release_memory(self, tags: list[str] | None = None) -> dict:
+        """Release *tags*, the KV pool only when the weights are a weight-cache
+        daemon's: releasing them would free memory that daemon and the other servers
+        of its launch share, and no weight sync here brings it back."""
+        if self._weights_held_by_daemon and (tags is None or "weights" in tags):
+            raise MemoryReleaseRefused(
+                "the weights are held by the weight-cache daemon (ATOM_PRELOAD), "
+                "shared with the other servers: they cannot be released; release "
+                "the KV pool only (sleep level 1)"
+            )
+        return super().release_memory(tags)
 
 
 class RLHFModelRunner(
