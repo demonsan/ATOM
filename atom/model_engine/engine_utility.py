@@ -329,6 +329,8 @@ class EngineUtilityHandler:
                 else:
                     # Its sync wrote earlier buckets, so it fails as a sync.
                     reply = self._refuse(cmd, args, refusal)
+                if cmd == "release_memory" and _wrote_nothing(reply):
+                    continue  # refused on every rank: nothing was released
                 # Track sleep/wake transitions
                 if cmd == "release_memory":
                     if "kv_cache" in memory_tags(args):
@@ -983,6 +985,12 @@ class EngineUtilityHandler:
                 "cmd": cmd,
                 "error": "; ".join(
                     f"TP rank {reply.tp_rank}: {reply.error}" for reply in failed
+                ),
+                # Said only when every failing rank refused before it did anything.
+                **(
+                    {"refused_before_writing": True}
+                    if all(reply.refused_before_writing for reply in failed)
+                    else {}
                 ),
             }
         return {"cmd": cmd, "result": replies[0].value}

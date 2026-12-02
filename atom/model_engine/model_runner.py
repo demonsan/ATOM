@@ -105,6 +105,7 @@ from atom.model_loader.weight_cache.client import (
     daemon_experts,
     daemon_load_extra,
     has_own_drafter,
+    holds_daemon_weights,
     left_rows,
 )
 from atom.model_loader.weight_utils import params_on_meta
@@ -1199,6 +1200,8 @@ class ModelRunner:
         model, self._checkpoint_param_names = build_and_load_model(
             config, model_class, device, rank=self.rank
         )
+        if holds_daemon_weights():
+            self._weights_held_by_daemon = True
         load_elapsed = time.perf_counter() - load_start
         logger.info(
             f"[{self.rank_name}] Model load done: {config.model} "
@@ -1214,6 +1217,8 @@ class ModelRunner:
         drafter = build_and_load_drafter(
             self.config, self.device, self, self.model, rank=self.rank
         )
+        if holds_daemon_weights():
+            self._weights_held_by_daemon = True
         load_elapsed = time.perf_counter() - load_start
         logger.info(
             f"[{self.rank_name}] Drafter load done: "

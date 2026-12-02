@@ -101,6 +101,11 @@ def daemon_experts(model: nn.Module) -> _Experts | None:
     return _Experts(_daemon, model, (read_session() or {}).get("placement") or {})
 
 
+def holds_daemon_weights() -> bool:
+    """Whether this process's model is a daemon's weights, mapped."""
+    return _daemon is not None
+
+
 def has_own_drafter() -> bool:
     """Whether a daemon's `load` would leave this process's drafter as it is."""
     return _own_drafter
