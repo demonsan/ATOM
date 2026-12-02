@@ -1518,7 +1518,7 @@ def test_a_daemon_tells_servers_what_it_holds_beside_the_weights(monkeypatch):
     def get_model(config, device, load):
         load.key = {"rank": 0}
         export = {"unshippable": [], "plan": {}, "views": dict(weights)}
-        process = {"changes": [], "views": {}}
+        process = {"changes": [], "env": {}, "views": {}}
         load.rec = SimpleNamespace(export=export, process=process, built={}, model=None)
 
     with atom_without_aiter() as load:
@@ -1873,7 +1873,7 @@ def test_a_launch_that_cannot_be_recorded_goes_without_the_cache(
         raise PermissionError("not this user's directory")
 
     monkeypatch.setattr(preload, "socket_dir", taken)
-    preload.record_launch("m", {"tp": 2})  # the server starts all the same
+    monkeypatch.setenv(preload._LAUNCH_ENV, preload.record_launch("m", {"tp": 2}))  # the server starts all the same
     assert not preload.launch_recorded()
 
 
@@ -1973,7 +1973,7 @@ def test_a_server_that_is_its_containers_init_goes_without_the_cache(
 ):
     # Its exit stops the container, and the daemon in it.
     monkeypatch.setattr(os, "getpid", lambda: 1)
-    preload.record_launch("m", {"tp": 2})
+    monkeypatch.setenv(preload._LAUNCH_ENV, preload.record_launch("m", {"tp": 2}))
     assert not preload.launch_recorded()
 
 
@@ -2866,7 +2866,7 @@ def test_the_command_line_does_not_change_weights(cache_dir):
 
 def test_what_a_launch_decided_reaches_its_ranks(cache_dir, monkeypatch):
     assert preload.read_session() is None  # no launch: a disk load
-    preload.record_launch("m", {"tp": 2})
+    monkeypatch.setenv(preload._LAUNCH_ENV, preload.record_launch("m", {"tp": 2}))
     assert preload.launch_recorded() and preload.read_session() is None
     found = {"socket": "/x/daemon_7.sock", "pid": 7, "log": None, "paths": _GPUS}
     preload.write_session(found)
