@@ -31,7 +31,6 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from atom import extensions
 from atom.model_engine.model_setup import (
     build_model,
     construct_drafter,
@@ -724,7 +723,6 @@ def _serve_rank(rank: int, config, ready, index: int, conn, launch_key=None) -> 
     from atom.utils.numa_utils import numa_bind_to_node
 
     enable_orphan_reaping()  # dies with the daemon's main process
-    extensions.load_extensions()  # spawned: loads the extensions itself
     set_process_title(f"WeightCache_{worker_process_name(config, rank)}")
     setup_weight_cache_rank_process(
         master_addr=config.master_addr, master_port=str(config.port)
