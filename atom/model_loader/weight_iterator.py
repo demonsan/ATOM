@@ -82,6 +82,14 @@ def _shard_tensor_names(st_file: str) -> list[str] | None:
     return None if parsed is None else list(parsed[0])
 
 
+_MAPPED_FROM_BYTES = 8 << 30
+
+
+def _span(meta: dict) -> int:
+    start, end = meta["data_offsets"]
+    return end - start
+
+
 def _read_shard(
     st_file: str, wants: Callable[[str], bool] | None
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
@@ -101,6 +109,14 @@ def _read_shard(
         return
     header, data_start = parsed
     entries = [(n, m) for n, m in header.items() if wants is None or wants(n)]
+    # A host table (tens of GiB, read row-wise by its loader) is mapped, as
+    # without `ATOM_DISABLE_MMAP`: read here, every rank would hold it whole.
+    tables = [n for n, m in entries if _span(m) >= _MAPPED_FROM_BYTES]
+    if tables:
+        entries = [(n, m) for n, m in entries if n not in tables]
+        with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+            for name in tables:
+                yield name, f.get_tensor(name)
     if not entries:
         return
     # Start the span on an aligned offset, so a tensor's offset in the buffer

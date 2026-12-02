@@ -1,17 +1,109 @@
 # SPDX-License-Identifier: MIT
 """Engram projection and FP32 residual gating, derived from PR #2185.
 
-Checkpoint I/O, table lookups and request staging are owned by separate
-modules.
+Table lookups and request staging are owned by separate modules; `EngramEmbed`
+is only where a load leaves a table's rows.
 """
 
+import os
+import threading
+
 import torch
+from aiter.dist.parallel_state import get_tp_group
 from torch import nn
 
 from atom.config import QuantizationConfig
+from atom.model_ops.engram import mapping
 from atom.model_ops.engram.device.gate import engram_post_wkv
+from atom.model_ops.engram.tables import HostEmbeddingTable
 from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.utils import atom_parameter
+
+# A table's values and scales arrive on two loader threads.
+_ROWS_LOCK = threading.Lock()
+
+
+class EngramEmbed(nn.Module):
+    """An Engram layer's table as the model's load takes it.
+
+    `weight` and `weight_scale` hold no rows: they carry the dtype and the
+    row loader. The rows stay where the checkpoint has them mapped, as `table`
+    (`HostEmbeddingTable`), until the Engram runtime binds them in the process
+    that serves (`EngramInputPreparer.from_tables`). Nothing here page-locks
+    or keeps an address, so a load may run in another process than the one
+    that serves, which then keeps only this rank's rows, shared
+    (`hold_shared`).
+    """
+
+    def __init__(self, config, layer_id: int):
+        super().__init__()
+        self.layer_id, self._config = layer_id, config
+        index = list(config.engram_layer_ids).index(layer_id)
+        self.num_rows = config.engram_num_embeddings[index]
+        self.head_dim = config.engram_head_dim
+        self.weight = atom_parameter(
+            torch.empty(0, self.head_dim, dtype=torch.float8_e4m3fn, device="cpu")
+        )
+        self.weight_scale = atom_parameter(
+            torch.empty(
+                0, self.head_dim // 32, dtype=torch.float8_e8m0fnu, device="cpu"
+            )
+        )
+        self.weight.weight_loader = self.weight_scale.weight_loader = self._load_rows
+        self.table: HostEmbeddingTable | None = None
+        self._arrived: dict[int, torch.Tensor] = {}
+
+    def _load_rows(self, param: nn.Parameter, rows: torch.Tensor) -> None:
+        """A checkpoint's whole table, values or scales; a table already held
+        is written in place (`HostEmbeddingTable.load`)."""
+        want = (self.num_rows, param.shape[1])
+        if tuple(rows.shape) != want or rows.dtype != param.dtype:
+            raise ValueError(
+                f"engram layer {self.layer_id}: table tensor {rows.dtype} "
+                f"{tuple(rows.shape)}, expected {param.dtype} {want}"
+            )
+        index = 0 if param is self.weight else 1
+        with _ROWS_LOCK:
+            if self.table is not None:
+                self.table.load(index, rows)
+                return
+            self._arrived[index] = rows
+            if len(self._arrived) == 2:
+                self.table = HostEmbeddingTable(
+                    self._arrived[0],
+                    self.num_rows,
+                    self.head_dim,
+                    scale=self._arrived[1],
+                )
+                self._arrived = {}
+
+    def shard_rows(self) -> tuple[int, int]:
+        """This TP rank's rows of the table: its whole hash heads, the range
+        `EngramHost` reads on this rank."""
+        config = mapping.EngramConfig.from_hf(self._config.to_dict())
+        group = get_tp_group()
+        head_start, heads = mapping.shard_heads(
+            config.num_hash_heads, group.world_size, group.rank_in_group
+        )
+        sizes = mapping.head_vocab_sizes(config)[self.layer_id]
+        return mapping.shard_rows(sizes, head_start, heads)
+
+    def hold_shared(self, shared_dir: str | None = None) -> None:
+        """For a process that loads the table for others (a weight cache
+        daemon's rank): keep this rank's rows alone, in memory they map.
+        `shared_dir`: where the ranks that hold the same rows (the whole
+        table, under DP attention) find the one copy of them."""
+        if self.table is None:
+            return
+        lo, hi = self.shard_rows()
+        once = shared_dir and os.path.join(
+            shared_dir, f"engram_{self.layer_id}_{lo}_{hi}"
+        )
+        if not self.table.hold_shared(lo, hi, once):
+            raise RuntimeError(
+                f"engram layer {self.layer_id}: its rows cannot be held for "
+                "other processes"
+            )
 
 
 class EngramOp(nn.Module):

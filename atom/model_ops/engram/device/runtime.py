@@ -171,19 +171,29 @@ class EngramInputPreparer:
         self.mapping, self.host, self.resources = mapping, host, resources
 
     @classmethod
-    def from_checkpoint(cls, directory, config, max_tokens, device):
+    def from_tables(cls, tables, directory, config, max_tokens, device):
+        """Bind the tables the model's load left (`layer.EngramEmbed.table`,
+        by layer id) in the process that serves: page-locked, the TP group's
+        fallback voted and the device addresses taken (`EngramHost`), none of
+        which a load does. `directory`: the checkpoint, for its tokenizer."""
         from transformers import AutoTokenizer
 
-        from atom.model_loader.deepseek_v41 import engram_tables
+        from atom.model_loader.deepseek_v41 import check_checkpoint, file_tables
         from atom.model_ops.engram.mapping import (
             CompressedTokenizer,
             EngramConfig,
             NgramHashMapping,
         )
 
+        missing = sorted(set(config.engram_layer_ids) - set(tables))
+        if missing:
+            raise RuntimeError(
+                f"the model's load left no Engram table for layers {missing}"
+            )
+        check_checkpoint(directory, config)
+        tables = {layer: tables[layer] for layer in config.engram_layer_ids}
         resources = ExitStack()
         try:
-            tables = resources.enter_context(engram_tables(directory, config))
             tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
             engram_config = EngramConfig.from_hf(config.to_dict())
             mapping = NgramHashMapping(
@@ -201,6 +211,13 @@ class EngramInputPreparer:
                 device_lookup=EngramUva,
             )
             resources.callback(host.shutdown)
+            if not host.uva and not all(t.whole for t in tables.values()):
+                # The host gather reads whole tables, and these are row ranges
+                # another process holds: let go of them and read the
+                # checkpoint's files, as a launch that loads from disk does.
+                for table in tables.values():
+                    table.disable_uva()
+                tables.update(file_tables(directory, config))
             return cls(mapping, host, resources)
         except BaseException:
             resources.close()

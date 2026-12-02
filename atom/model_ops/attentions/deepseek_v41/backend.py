@@ -99,6 +99,20 @@ class _Unsettled:
     state_owed: bool = False
 
 
+def _loaded_engram_tables(atom_config) -> dict:
+    """Each Engram layer's table as the model's load left it, by layer id.
+    Through the layers the runtime model names for its forward
+    (`static_forward_context`): a plugin's shim runner has no model."""
+    tables = {}
+    for entry in atom_config.compilation_config.static_forward_context.values():
+        layer = entry[0] if isinstance(entry, tuple) else entry
+        engram = getattr(layer, "engram", None)
+        embed = getattr(engram, "embed", None)
+        if embed is not None and embed.table is not None:
+            tables[engram.layer_id] = embed.table
+    return tables
+
+
 class DeepseekV41Backend(AttentionBackend):
     @staticmethod
     def get_name():
@@ -287,7 +301,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         self.cache = self.copies = self.engram = None
         self.dummy_weights = bool(model_runner.config.load_dummy)
         if not self.dummy_weights and self.config.engram_layer_ids:
-            self.engram = EngramInputPreparer.from_checkpoint(
+            self.engram = EngramInputPreparer.from_tables(
+                _loaded_engram_tables(model_runner.config),
                 local_model_dir(model_runner.config.model),
                 self.config,
                 self.max_num_batched_tokens,

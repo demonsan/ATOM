@@ -9,6 +9,7 @@ context on the new weights.
 """
 
 import queue
+import time
 from collections import deque
 from types import SimpleNamespace
 
@@ -17,11 +18,15 @@ from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 
 with stubbed_aiter():
+    from atom.model_engine import llm_engine
     from atom.model_engine.engine_core import DPEngineCoreProc, EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
+from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.engine_utility import (
     PAUSE_GENERATION_CMD,
     RESUME_GENERATION_CMD,
+    WEIGHTS_IN_USE_CMD,
+    WEIGHTS_STOPPED_CMD,
     EngineUtilityHandler,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
@@ -60,9 +65,11 @@ def _engine(scheduler, cls=EngineCore):
     return engine
 
 
-def _run(engine, cmd, args=None):
+def _run(engine, cmd, args=None, runners=None):
     out = queue.Queue()
-    handler = EngineUtilityHandler(None, out, label="test", scheduler=engine.scheduler)
+    handler = EngineUtilityHandler(
+        runners, out, label="test", scheduler=engine.scheduler
+    )
     pending = queue.Queue()
     pending.put_nowait((cmd, {} if args is None else args))
     engine._has_pending_utility = True
@@ -127,6 +134,184 @@ def test_paused_update_resumed_recomputes_on_the_new_weights():
     batch, active = sched.schedule()
     assert batch.total_seqs_num_prefill == 2
     assert sorted(active) == sorted(seq.id for seq in seqs)
+
+
+def test_stopped_weights_hold_the_engine_until_they_are_in_use_again():
+    # A weight cache daemon's `stop` and `load`, for the engine that maps its
+    # weights.
+    sched, seqs = _running(2)
+    engine = _engine(sched)
+    asked = []
+
+    def utility_rpc(method, payload, timeout):
+        asked.append((method, payload.args))
+        return [RpcResult(payload.request_id, 0)]
+
+    runners = SimpleNamespace(utility_rpc=utility_rpc)
+    reply = _run(engine, WEIGHTS_STOPPED_CMD, {"rewrite": True}, runners)
+
+    assert "error" not in reply and engine._generation_paused
+    # Every rank let what it had sent to its device finish.
+    assert asked == [("await_forwards", (True,))]
+    # Unchanged, what was running goes on where it was...
+    _run(engine, WEIGHTS_IN_USE_CMD, {"changed": False})
+    assert not engine._generation_paused and list(sched.running) == seqs
+    # ...and on other values it recomputes its context; the runners are asked
+    # nothing more (what they made of the weights came with the load).
+    _run(engine, WEIGHTS_STOPPED_CMD, {}, runners)
+    _run(engine, WEIGHTS_IN_USE_CMD, {"changed": True}, runners)
+    assert asked[-1][0] == "await_forwards" and not engine._generation_paused
+    batch, active = sched.schedule()
+    assert batch.total_seqs_num_prefill == 2
+    assert sorted(active) == sorted(seq.id for seq in seqs)
+
+
+def test_other_weights_put_eplb_back_where_a_load_leaves_the_experts():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    asked, fails = [], []
+
+    def utility_rpc(method, payload, timeout):
+        asked.append(method)
+        error = fails[0] if fails else None
+        return [RpcResult(payload.request_id, 0, error=error)]
+
+    runners = SimpleNamespace(utility_rpc=utility_rpc)
+    args = {"changed": True, "reset_experts": True}
+    _run(engine, WEIGHTS_STOPPED_CMD, {}, runners)
+    # A rank that could not: the engine is not resumed (its launch is told).
+    fails.append("no EP group")
+    reply = _run(engine, WEIGHTS_IN_USE_CMD, args, runners)
+    assert "no EP group" in reply["error"] and engine._generation_paused
+    fails.clear()
+    reply = _run(engine, WEIGHTS_IN_USE_CMD, args, runners)
+    assert asked[-2:] == ["reset_expert_placement"] * 2
+    assert "error" not in reply and not engine._generation_paused
+
+
+def _answering_runners():
+    return SimpleNamespace(
+        utility_rpc=lambda method, payload, timeout: [RpcResult(payload.request_id, 0)]
+    )
+
+
+def test_a_stop_ends_every_request_the_engine_has_and_later_ones_wait():
+    sched, seqs = _running(2)
+    queued = Sequence([20, 21, 22], 4, SamplingParams(max_tokens=40))
+    sched.add(queued)
+    engine = _engine(sched)
+    engine.output_queue = queue.Queue()
+    why = "server_abort: other weights are loaded"
+
+    reply = _run(engine, WEIGHTS_STOPPED_CMD, {"abort": why}, _answering_runners())
+
+    # Two ran and one waited; each is answered now, while the engine is held.
+    assert reply["aborted"] == (2, 1) and engine._generation_paused
+    ended = engine.output_queue.get_nowait()
+    assert {seq.id for seq in ended} == {seq.id for seq in (*seqs, queued)}
+    assert all(seq.leave_reason == why for seq in ended)
+    assert not sched.running and not sched.waiting
+    # One that comes during the stop waits, and runs on the weights after it.
+    later = Sequence([30, 31, 32], 4, SamplingParams(max_tokens=40))
+    sched.add(later)
+    _run(engine, WEIGHTS_IN_USE_CMD, {"changed": True}, _answering_runners())
+    _, active = sched.schedule()
+    assert list(active) == [later.id]
+
+
+def test_a_stop_that_cannot_end_what_runs_is_refused_and_ends_nothing():
+    sched, seqs = _running(2)
+    engine = _engine(sched)
+
+    def held(**kw):
+        raise RuntimeError("KV transfers are still in flight")
+
+    engine.prepare_kv_change = held
+    reply = _run(
+        engine, WEIGHTS_STOPPED_CMD, {"abort": "server_abort: x"}, _answering_runners()
+    )
+
+    assert "still in flight" in reply["error"] and list(sched.running) == seqs
+    # Without a reason no request ends: a launch asking whether it could stop.
+    del engine.prepare_kv_change
+    reply = _run(engine, WEIGHTS_STOPPED_CMD, {"rewrite": True}, _answering_runners())
+    assert "aborted" not in reply and list(sched.running) == seqs
+
+
+def test_a_launch_tells_its_engines_why_and_logs_how_many_requests_ended(monkeypatch):
+    sent, logged = [], []
+
+    def tell(cmd, **kw):
+        sent.append((cmd, kw))
+        return [{"aborted": (2, 1)}, {"aborted": (0, 3)}]  # two DP engines
+
+    llm = SimpleNamespace(core_mgr=SimpleNamespace(broadcast_utility_command_sync=tell))
+    monkeypatch.setattr(llm_engine.logger, "warning", logged.append)
+    llm_engine.LLMEngine._weights_stopped(llm, False, "other weights are loaded")
+
+    reason = "server_abort: other weights are loaded"
+    told = {"rewrite": False, "abort": reason, "undo": False}
+    assert sent == [(WEIGHTS_STOPPED_CMD, told)]
+    assert "ended 6 request(s) (2 running, 4 waiting)" in logged[0]
+    # Only asked whether it could stop: no request ends, nothing to say.
+    llm_engine.LLMEngine._weights_stopped(llm, True)
+    assert sent[-1][1] == {"rewrite": True, "abort": None, "undo": False}
+    assert len(logged) == 1
+
+
+def test_a_restore_has_the_runners_undo_what_they_did_and_ends_no_request():
+    sched, seqs = _running(2)
+    engine = _engine(sched)
+    asked = []
+
+    def utility_rpc(method, payload, timeout):
+        asked.append(method)
+        return [RpcResult(payload.request_id, 0, value=["EPLB: back"])]
+
+    runners = SimpleNamespace(utility_rpc=utility_rpc)
+    reply = _run(engine, WEIGHTS_STOPPED_CMD, {"undo": True}, runners)
+    # Once nothing runs on the weights; held until they are in use again.
+    assert asked == ["await_forwards", "undo_weight_changes"]
+    assert reply["result"] == ["EPLB: back"] and engine._generation_paused
+    assert list(sched.running) == seqs
+    # A launch gets what its engines undid (they all say the same).
+    tell = lambda cmd, **kw: [reply, reply]
+    llm = SimpleNamespace(core_mgr=SimpleNamespace(broadcast_utility_command_sync=tell))
+    undone = llm_engine.LLMEngine._weights_stopped(llm, False, None, True)
+    assert undone == ["EPLB: back"]
+
+
+def test_a_dp_engine_syncs_its_state_while_its_runners_work_with_other_engines():
+    # What the runners of every engine do together starts on a peer only once
+    # that peer's state sync, which waits for this engine's, has returned.
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)), DPEngineCoreProc)
+    synced = []
+    engine._sync_dp_state = lambda *flags: synced.append(flags)
+
+    def utility_rpc(method, payload, timeout):
+        deadline = time.monotonic() + 5
+        while method == "reset_expert_placement" and len(synced) < 2:
+            assert time.monotonic() < deadline, "the engine does not sync"
+            time.sleep(0.01)
+        return [RpcResult(payload.request_id, 0)]
+
+    runners = SimpleNamespace(utility_rpc=utility_rpc)
+    reply = _run(engine, WEIGHTS_IN_USE_CMD, {"reset_experts": True}, runners)
+    # As a held rank does: no work of its own, not shutting down, held.
+    assert "error" not in reply and synced[0] == (False, False, True)
+
+
+def test_a_closed_engine_is_none_of_its_daemons_servers_any_more(monkeypatch):
+    from atom.model_loader.weight_cache import session
+
+    closed = []
+    monkeypatch.setattr(session, "close_session", lambda: closed.append("session"))
+    llm = SimpleNamespace(core_mgr=SimpleNamespace(close=lambda: closed.append("core")))
+    monkeypatch.delenv("ATOM_PRELOAD", raising=False)
+    llm_engine.LLMEngine.close(llm)  # no daemon's weights: nobody to tell
+    monkeypatch.setenv("ATOM_PRELOAD", "1")
+    llm_engine.LLMEngine.close(llm)
+    assert closed == ["core", "session", "core"]
 
 
 # ── the busy loops ─────────────────────────────────────────────────────────
@@ -232,6 +417,11 @@ def test_the_pp_head_refuses_a_pause_its_pipeline_does_not_empty_for():
 
     assert "still in the pipeline" in reply["error"]
     assert not engine._generation_paused, "paused or not, never half"
+    # A weight cache daemon's stop is refused the same way: the engine lives.
+    stop = {"timeout": 0.05, "abort": "server_abort: x"}
+    reply = _run(engine, WEIGHTS_STOPPED_CMD, stop, _answering_runners())
+    assert "still in the pipeline" in reply["error"]
+    assert not engine._generation_paused
 
 
 def test_a_later_pp_stage_keeps_forwarding_what_the_head_sent():

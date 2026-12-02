@@ -65,7 +65,7 @@ from atom.multimodal.registry import get_native_multimodal_processor
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
-from atom.process_env import scoped_env, setup_api_server_launch
+from atom.process_env import scoped_env
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
@@ -117,8 +117,10 @@ from .protocol import (
     CompletionRequest,
     ModelCard,
     ModelList,
+    ServerAborted,
     check_media_handoff,
     ended_by_stop,
+    raise_for_server_abort,
     validate_max_tokens,
 )
 from .reasoning import (
@@ -1387,6 +1389,7 @@ async def generate_async(
                     engine.core_mgr.abort_request(seq.id)
             engine.io_processor.requests.pop(seq.id, None)
 
+    raise_for_server_abort(finish_reason)
     decoded = decode and not sampling_params.logprobs
     text = delivered_text(all_token_ids) if decoded else ""
     num_tokens_input = (
@@ -1492,6 +1495,8 @@ async def generate_async_multimodal(
                 with contextlib.suppress(Exception):
                     engine.core_mgr.abort_request(seq.id)
             engine.io_processor.requests.pop(seq.id, None)
+
+    raise_for_server_abort(finish_reason)
 
     response = {
         "text": delivered_text(all_token_ids),
@@ -1611,6 +1616,9 @@ async def generate_async_fanout(
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
             if item.get("finished", False):
+                # One the server ended: the others are not waited for (one
+                # the engine had not taken in yet goes on), but aborted below.
+                raise_for_server_abort(item.get("finish_reason"))
                 per_finish_reason[idx] = item.get("finish_reason")
                 finished[idx] = True
         _all_finished = True
@@ -3054,6 +3062,8 @@ async def _chat_completions(
     except ValueError as e:
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+    except ServerAborted:
+        raise  # 503 and why, as it is
     except Exception as e:
         logger.exception("Error in %s", route)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -3388,6 +3398,8 @@ async def _completions(
     except ValueError as e:
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+    except ServerAborted:
+        raise  # 503 and why, as it is
     except Exception as e:
         logger.exception("Error in %s", route)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -3668,6 +3680,21 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                             yield stream_message_delta(stop_reason, output_tokens)
                             yield stream_message_stop()
                             break
+                except ServerAborted as exc:
+                    aborted = False  # the engine ended it: nothing to abort
+                    for _frame in stream_failure_frames(
+                        exc,
+                        blocks,
+                        output_tokens,
+                        opening=(
+                            None
+                            if message_started
+                            else stream_message_start(
+                                request_id, model_name, input_tokens, 0
+                            )
+                        ),
+                    ):
+                        yield _frame
                 except Exception as exc:
                     # Every block this stream opened has to be closed, and the
                     # client has to be told why. There was no `except` at all:
@@ -3778,6 +3805,14 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             content={
                 "type": "error",
                 "error": {"type": "invalid_request_error", "message": message},
+            },
+        )
+    except ServerAborted as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "type": "error",
+                "error": {"type": "api_error", "message": str(exc)},  # as its stream
             },
         )
     except Exception as e:
@@ -4065,6 +4100,12 @@ async def responses_create(raw_request: Request):
                             ):
                                 yield _frame
                             break
+                except ServerAborted as exc:
+                    aborted = False  # the engine ended it: nothing to abort
+                    for _frame in responses_stream_failure_frames(
+                        exc, emitter, opened=opened
+                    ):
+                        yield _frame
                 except Exception as exc:
                     logger.exception("Error streaming responses")
                     for _frame in responses_stream_failure_frames(
@@ -4130,6 +4171,8 @@ async def responses_create(raw_request: Request):
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
     except ValueError as exc:
         return await value_error_handler(raw_request, exc)
+    except ServerAborted as exc:
+        return await openai_http_error_handler(raw_request, exc)
     except Exception as e:
         logger.exception("Error in responses_create")
         return JSONResponse(
@@ -4323,6 +4366,78 @@ def server_info_body() -> dict:
     }
 
 
+def _model_weight_reply(why: list[str], done: str):
+    if why:
+        reply = {"success": False, "message": "\n".join(why)}
+        return JSONResponse(reply, status_code=400)
+    return {"success": True, "message": done}
+
+
+@_engine_route("/model_weight/load", methods=["POST"])
+async def model_weight_load(raw_request: Request):
+    """Write the checkpoint at ``model_path`` (another one of this model) into
+    the weights this server has from its weight cache daemon, for every server
+    that has them. Answers once they serve it."""
+    from atom.model_loader.weight_cache.session import change_weights
+
+    try:
+        body = await raw_request.json()
+    except ValueError:
+        body = None
+    model = body.get("model_path") if isinstance(body, dict) else None
+    if not isinstance(model, str) or not model:
+        return _model_weight_reply(['body must be {"model_path": checkpoint}'], "")
+    logger.info(f"[weight-cache] load of {model} asked for")
+    started = time.monotonic()
+    why = await asyncio.to_thread(change_weights, "load", model)
+    took = f"{time.monotonic() - started:.0f}s"
+    if why:
+        logger.error(f"[weight-cache] load of {model} not done ({took}): {why}")
+    else:
+        logger.info(f"[weight-cache] load of {model} done ({took})")
+    return _model_weight_reply(why, f"The weights are now {model}'s.")
+
+
+@_engine_route("/model_weight/stop", methods=["POST"])
+async def model_weight_stop():
+    """The servers that have this server's weight cache daemon's weights run
+    nothing on them until a load."""
+    from atom.model_loader.weight_cache.session import change_weights
+
+    why = await asyncio.to_thread(change_weights, "stop")
+    return _model_weight_reply(why, "The weights are stopped until a load.")
+
+
+@_engine_route("/model_weight/restore", methods=["POST"])
+async def model_weight_restore():
+    """The weights this server has from its weight cache daemon as their load
+    left them: the servers undo what they did to them, and what then still
+    differs is written again from the checkpoint. Says what was done."""
+    from atom.model_loader.weight_cache.session import change_weights
+
+    said: dict = {}
+    why = await asyncio.to_thread(change_weights, "restore", None, said)
+    reply = _model_weight_reply(why, "The weights are as their load left them.")
+    if why:
+        return reply
+    did = ("undone", "storages_differed", "bytes_rewritten")
+    return {**reply, **{k: said.get(k) for k in did}}
+
+
+@_engine_route("/model_weight/status")
+async def model_weight_status():
+    """The checkpoint this server's weight cache daemon holds."""
+    from atom.model_loader.weight_cache.session import weights_status
+
+    status = await asyncio.to_thread(weights_status)
+    if status is None:
+        detail = "This server's weights are not a weight cache daemon's."
+        raise HTTPException(status_code=404, detail=detail)
+    if "error" in status:  # its daemon has gone
+        return JSONResponse(status, status_code=503)
+    return status
+
+
 @_engine_route("/start_profile", methods=["POST"])
 async def start_profile():
     """Start profiling the engine."""
@@ -4501,11 +4616,6 @@ def main():
 
         run_daemon(EngineArgs.from_cli_args(args))
         return
-    if envs.ATOM_PRELOAD == "server":
-        from atom.model_loader.weight_cache.preload import record_launch
-
-        # the runners start a daemon with it
-        setup_api_server_launch(record_launch())
 
     _setup_frontend(args)
     if args.grpc_port is not None:

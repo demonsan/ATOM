@@ -87,6 +87,12 @@ def setup_api_server_launch(preload_launch: str | None) -> None:
     _apply({PRELOAD_LAUNCH_ENV: preload_launch})
 
 
+def setup_weight_cache_load_process() -> None:
+    """A weight cache daemon's load process, once it has read its share of the
+    checkpoint ahead: the loader's own prefetch, which reads whole files, is off."""
+    os.environ["ATOM_LOADER_PREFETCH"] = "false"
+
+
 def setup_model_runner_process(
     *,
     master_addr: str,

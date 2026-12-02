@@ -369,3 +369,140 @@ def test_execute_rebalance_drains_runtime_generator():
     with pytest.raises(StopIteration):
         next(gen)
     assert steps == ["chunk0", "chunk1"]
+
+
+def test_a_reset_puts_the_placement_back_where_a_load_leaves_the_experts(monkeypatch):
+    monkeypatch.setattr(eplb, "get_tp_group", lambda: _FakeTPGroup(world_size=1))
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=2)
+    manager = eplb.EPLBManager(
+        enabled=True,
+        monitor=monitor,
+        rebalance_interval=8,
+        rebalance_min_balancedness=0.8,
+        rebalance_balancedness_agg="min",
+    )
+    shape = {
+        "num_layers": 2,
+        "num_logical_experts": 4,
+        "num_physical_experts": 6,
+        "ep_size": 2,
+        "ep_rank": 0,
+    }
+    live = manager.live_metadata = eplb.ExpertLocationMetadata.from_trivial(**shape)
+    monitor.initialize_for_metadata(live)
+    maps = (
+        "physical_to_logical_map",
+        "logical_to_physical_map",
+        "logical_replica_count",
+        "logical_to_rank_dispatch_physical_map",
+    )
+    held = {name: getattr(live, name).data_ptr() for name in maps}
+    # A rebalance moved experts, with load seen and another migration under way.
+    for name in maps:
+        getattr(live, name).copy_(getattr(live, name).flip(-1))
+    monitor.on_forward_start()
+    monitor._cur_pass_count.fill_(3)
+    monitor.on_forward_end(is_dummy_run=False)
+    gen = manager._gen
+    manager._rebalance_count, manager._rebalancing_stopped = 2, True
+    filled = []
+    manager.fill_redundant = lambda: filled.append(1)
+
+    manager.reset_placement()
+
+    fresh = eplb.ExpertLocationMetadata.from_trivial(**shape)
+    for name in maps:
+        assert torch.equal(getattr(live, name), getattr(fresh, name))
+        assert getattr(live, name).data_ptr() == held[name]  # graphs hold these
+    assert monitor._filled == 0 and not monitor._expert_load_window.any()
+    assert manager._gen is not gen and manager.rebalance_count == 0
+    assert not manager.rebalancing_stopped
+    assert filled == [1]  # the redundant slots are copied anew
+
+
+class _Held:
+    """What a weight cache daemon's side hears of the experts it holds
+    (`weight_cache.client._Experts`)."""
+
+    def __init__(self, placement=None):
+        self.placement, self.said = placement or {}, []
+
+    def moving(self, layers):
+        self.said.append(("moving", sorted(layers)))
+
+    def moved(self, layers, rows, initial=False):
+        self.said.append(("moved", rows, initial))
+
+
+_TRIVIAL, _ELSEWHERE = [0, 1, 2, 3, 0, 1], [0, 1, 2, 3, 3, 2]
+
+
+def _placed_manager(monkeypatch, held=None):
+    """A manager of two layers (4 experts in 6 slots) at the initial
+    placement, and the layers it has migrated: (manager, migrated)."""
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=2)
+    manager = eplb.EPLBManager(
+        enabled=True,
+        monitor=monitor,
+        rebalance_interval=8,
+        rebalance_min_balancedness=0.8,
+        rebalance_balancedness_agg="min",
+    )
+    manager.live_metadata = eplb.ExpertLocationMetadata.from_trivial(
+        num_layers=2,
+        num_logical_experts=4,
+        num_physical_experts=6,
+        ep_size=2,
+        ep_rank=0,
+    )
+    monitor.initialize_for_metadata(manager.live_metadata)
+    manager._moe_layers, manager._ep_group = {0: "layer 0", 1: "layer 1"}, object()
+    manager._held = held
+    migrated = []
+
+    def migrate(*, layer_ids, new_meta, live_meta, **_):
+        migrated.append(list(layer_ids))
+        live_meta.update(new_meta, layer_ids)
+
+    monkeypatch.setattr(eplb, "migrate_and_commit_chunk", migrate)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda group=None: None)
+    return manager, migrated
+
+
+def test_a_restore_moves_the_experts_back_and_tells_the_daemon(monkeypatch):
+    held = _Held()
+    manager, migrated = _placed_manager(monkeypatch, held)
+    # A rebalance had moved layer 1's experts, with another one under way.
+    assert manager._adopt({1: _ELSEWHERE}) == {1}
+    gen = manager._gen
+    manager._rebalance_count, manager._rebalancing_stopped = 2, True
+
+    undone = manager.restore_placement()
+
+    # Only the layer that moved, by the migration a rebalance uses; the
+    # daemon heard before and after, with where its experts are now.
+    assert migrated == [[1]] and len(undone) == 1
+    assert held.said == [("moving", [1]), ("moved", {1: _TRIVIAL}, False)]
+    assert manager.live_metadata.physical_to_logical_map.tolist() == [_TRIVIAL] * 2
+    assert manager._gen is not gen and manager.rebalance_count == 0
+    assert not manager.rebalancing_stopped
+    # Nothing moved since: nothing to undo.
+    assert manager.restore_placement() == [] and migrated == [[1]]
+
+
+def test_eplb_starts_from_where_the_launch_before_left_the_experts(monkeypatch):
+    held = _Held({1: _ELSEWHERE})
+    manager, migrated = _placed_manager(monkeypatch, held)
+    kept = manager._adopt(held.placement)
+    manager.fill_redundant([i for i in (0, 1) if i not in kept])
+    live = manager.live_metadata
+    assert live.physical_to_logical_map.tolist() == [_TRIVIAL, _ELSEWHERE]
+    assert live.logical_replica_count.tolist() == [[2, 2, 1, 1], [1, 1, 2, 2]]
+    assert live.logical_to_physical_map[1, 3].tolist() == [3, 4, -1]
+    # Only the layer a load left gets its replicas filled, as loaded from here.
+    assert migrated == [[0]]
+    assert held.said == [("moving", [0]), ("moved", {0: _TRIVIAL}, True)]
+    # A placement that lacks an expert is no placement of these weights.
+    with pytest.raises(RuntimeError, match="restart the daemon"):
+        manager._adopt({1: [0, 1, 2, 2, 2, 2]})

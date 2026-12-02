@@ -5,6 +5,7 @@ fingerprints, tensor content checksums, and the walk over a model's state."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import dataclasses
 import enum
@@ -199,11 +200,30 @@ def _json(v: Any) -> str:
 
 _CHECKSUM_CHUNK = 1 << 24
 _CHECKSUM_WEIGHTS: dict[str, torch.Tensor] = {}
+# A host tensor this large (a table in shared rows) is summed on threads.
+_HOST_THREADS_FROM = 1 << 30
+
+
+def _host_sums(flat: torch.Tensor) -> str:
+    """A large host tensor's checksum: wrapping 64-bit sums of its chunks,
+    the second weighted by the chunk, a chunk a thread (numpy drops the GIL)."""
+    data = flat.numpy()
+    words = data[: data.size // 8 * 8].view(np.uint64)
+    starts = range(0, words.size, _CHECKSUM_CHUNK)
+    with concurrent.futures.ThreadPoolExecutor(min(32, os.cpu_count() or 1)) as pool:
+        sums = list(
+            pool.map(lambda i: int(words[i : i + _CHECKSUM_CHUNK].sum()), starts)
+        )
+    mask = (1 << 64) - 1
+    s1 = sum(sums) + int(data[words.size * 8 :].sum(dtype=np.uint64))
+    s2 = sum((k + 1) * s for k, s in enumerate(sums))
+    return f"{data.size}:{s1 & mask:x}:{s2 & mask:x}"
 
 
 def _weighted_sums(t: torch.Tensor):
     """(bytes, s1, s2) of a tensor's raw bytes with the sums left on its
-    device, or a fixed string for meta and empty tensors."""
+    device, or a string: fixed for meta and empty tensors, the checksum of a
+    large host tensor."""
     if t.is_meta:
         return "meta"
     if t.numel() == 0:
@@ -213,6 +233,8 @@ def _weighted_sums(t: torch.Tensor):
         flat = flat.contiguous()
     flat = flat.reshape(-1).view(torch.uint8)
     n = flat.numel()
+    if not flat.is_cuda and n >= _HOST_THREADS_FROM:
+        return _host_sums(flat)
     x = flat
     for dt, size in ((torch.int64, 8), (torch.int32, 4)):
         if n % size == 0 and flat.storage_offset() % size == 0:

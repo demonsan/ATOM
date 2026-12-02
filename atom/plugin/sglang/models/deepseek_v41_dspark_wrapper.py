@@ -430,9 +430,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=normed)
 
     def prepare_v41_draft_graph(self) -> None:
-        """Build the block's lazy caches -- the stages' layer ids and the
-        noise row (a TP all-reduce of the shared embedding) -- before any
-        draft graph capture, so neither is first built under a capture.
+        """Build the block's lazy cache -- the stages' layer ids -- before any
+        draft graph capture, so it is not first built under a capture (the
+        noise row is a weight the draft loaded).
         SGLang attaches the target's embed and head (`attach_shared_modules`)
         before it sets any graph state up."""
         embed = self.model.embed
