@@ -61,6 +61,7 @@ def _engine(scheduler, cls=EngineCore):
     engine._next_idle_kv_drain = 0.0
     engine._has_pending_utility = True
     engine._is_rl_weights_offloaded = False
+    engine._kv_pool_released = False
     engine._weight_sync_fenced = False
     engine._rl_weights_inconsistent = False
     engine._generation_paused = False
@@ -327,12 +328,61 @@ def test_a_closed_engine_is_none_of_its_daemons_servers_any_more(monkeypatch):
     assert closed == ["core", "session", "core"]
 
 
+class _Runners:
+    """Runners that release and resume their memory without error, on every rank."""
+
+    proc_num = 1
+
+    def utility_rpc(self, method, payload, timeout=300.0):
+        return [RpcResult(payload.request_id, 0, value={"weights_discarded": False})]
+
+
+def _run_with_runners(engine, cmd, args):
+    out = queue.Queue()
+    handler = EngineUtilityHandler(
+        _Runners(), out, label="test", scheduler=engine.scheduler
+    )
+    pending = queue.Queue()
+    pending.put_nowait((cmd, args))
+    engine._has_pending_utility = True
+    handler.process_queue(pending, engine)
+    return out.get_nowait()[1]
+
+
+def test_a_pause_a_kv_sleep_a_resume_and_a_wake_hold_the_engine_until_the_last_of_them():
+    # pause -> sleep(level=1) -> resume_generation -> wake_up(["kv_cache"]): the engine
+    # runs nothing from the pause to the wake, however the two holds are lifted.
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
+    engine.prepare_kv_change = lambda **kw: None
+    engine._forget_cached_prefixes = lambda: None
+
+    assert "error" not in _run(engine, PAUSE_GENERATION_CMD, {"pause_id": "p"})
+    assert "error" not in _run_with_runners(
+        engine, "release_memory", {"tags": ["kv_cache"]}
+    )
+    assert engine._generation_paused and engine._kv_pool_released
+
+    assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p"})
+    assert not engine._generation_paused
+    assert engine._is_engine_held(), "the pool is gone: resume must not schedule"
+
+    assert "error" not in _run_with_runners(
+        engine, "resume_memory", {"tags": ["kv_cache"]}
+    )
+    assert not engine._is_engine_held()
+
+
 # ── the busy loops ─────────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
     "flag",
-    ["_is_rl_weights_offloaded", "_weight_sync_fenced", "_generation_paused"],
+    [
+        "_is_rl_weights_offloaded",
+        "_kv_pool_released",
+        "_weight_sync_fenced",
+        "_generation_paused",
+    ],
 )
 def test_each_flag_alone_holds_the_engine(flag):
     engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
@@ -358,6 +408,20 @@ def test_a_held_engine_reports_kv_transfers_back_but_starts_none(offloaded, repo
     assert calls == reported, "nothing runs while the KV pool may be released"
 
 
+def test_a_released_kv_pool_starts_no_transfer_and_reports_none_either():
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
+    engine._kv_pool_released = True
+    engine.has_pending_kv_work = lambda: True
+    calls = []
+    engine._advance_idle_kv_transfer = lambda dispatch_new=True: calls.append(
+        dispatch_new
+    )
+
+    engine._report_held_kv_work()
+
+    assert calls == [], "nothing runs while the KV pool is gone"
+
+
 def test_one_held_dp_rank_holds_every_rank():
     reported = []
     closed = []
@@ -370,6 +434,7 @@ def test_one_held_dp_rank_holds_every_rank():
         label="test",
         utility_queue=None,
         _is_rl_weights_offloaded=False,
+        _kv_pool_released=False,
         _weight_sync_fenced=False,
         _generation_paused=True,
         _report_backlog=False,
