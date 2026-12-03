@@ -558,7 +558,6 @@ class EngineCore:
         (None: it can)."""
         return None
 
-
     def begin_drain(self) -> None:
         """Close the scheduler's admission (``CoreManager.drained``): requests that have not
         started stay queued, in order, until ``scheduler.open_admission``; the rest finish.

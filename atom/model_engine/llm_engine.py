@@ -2,9 +2,9 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
+import contextlib
 import itertools
 import logging
-import contextlib
 import time
 from collections import Counter
 from dataclasses import fields, replace

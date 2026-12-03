@@ -6,8 +6,8 @@
 requests run. The runner's method, the engine's utility command, the DP vote, the
 degraded state and the engine class that drives it."""
 
-import datetime
 import contextlib
+import datetime
 import queue
 import types
 from types import SimpleNamespace
@@ -762,6 +762,8 @@ def test_an_engine_with_requests_in_flight_refuses_and_so_does_the_group():
     reply = _recapture(engine, runners)
 
     assert reply["result"]["status"] == "refused"
-    assert "in flight" in reply["result"]["error"] and "drain" in reply["result"]["error"]
+    assert (
+        "in flight" in reply["result"]["error"] and "drain" in reply["result"]["error"]
+    )
     assert runners.asked == ["recapture_preflight"], "nothing was captured or dropped"
     assert votes == [0], "the refusal is voted, so a peer does not wait in the capture"
