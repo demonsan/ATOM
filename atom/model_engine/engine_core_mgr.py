@@ -4,6 +4,7 @@
 import asyncio
 import copy
 import hashlib
+import itertools
 import logging
 import multiprocessing
 import multiprocessing.shared_memory
@@ -369,6 +370,9 @@ class CoreManager:
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
         self._draining = False  # inside `drained()`
+        # Numbers the dp_sync commands: the engines of a DP group run them together,
+        # oldest number first, whatever order they arrived in.
+        self._dp_seq = itertools.count(1)
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -2161,6 +2165,11 @@ class CoreManager:
     ) -> list[RpcResult]:
         """Run *method* on every DP engine's every TP runner.
 
+        Each engine runs the call when its own loop gets to it, so *method* must not run a
+        collective across the DP engines (it would deadlock against the engines' own). A
+        command that must is a utility command sent with ``dp_sync``
+        (`broadcast_utility_command`).
+
         Returns replies in DP-major then TP-rank order. Every rank is
         represented: a DP engine that did not answer in time contributes one
         failed :class:`RpcResult` per TP rank rather than silently shortening
@@ -2277,6 +2286,20 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        if kwargs.get("dp_sync") and getattr(self, "pp_size", 1) > 1:
+            # Pipeline stages are the engines of one replica, not a DP group, and a
+            # command that moves the KV pool goes to the head first (`_utility_phases`):
+            # there is nothing to run together.
+            kwargs["dp_sync"] = False
+        if kwargs.get("dp_sync"):
+            if _ranks is not None and set(_ranks) != set(
+                range(len(self.control_sockets))
+            ):
+                raise ValueError(
+                    f"{cmd!r} with dp_sync goes to every engine: the DP group runs it "
+                    "together, and one that is missing would hold the others forever"
+                )
+            kwargs["dp_seq"] = next(self._dp_seq)
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
