@@ -1035,6 +1035,8 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
+        # Set by `CoreManager.drained`: requests that have not started stay queued.
+        self.admission_closed = False
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
         # per-iteration compute_detailed_aggregates never pays an os.getenv.
@@ -1638,6 +1640,8 @@ class Scheduler:
                 seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS
                 or str(seq.id) not in ready
                 or len(self.running) >= self.max_num_seqs
+                # a drain holds it: it starts after the drain
+                or self._held_back(seq)
             ):
                 self.waiting.append(seq)
                 continue
@@ -2095,10 +2099,26 @@ class Scheduler:
         # before EngineCore drains `_rejected` via take_rejected(), and
         # llm.generate() blocks forever.
         return (
-            not self.waiting
+            (
+                not self.waiting
+                or (self.admission_closed and all(map(self._held_back, self.waiting)))
+            )
             and not self.running
             and not self._rejected
             and not self.deferred_free_blocks
+        )
+
+    def _held_back(self, seq: Sequence) -> bool:
+        """Whether ``seq`` waits for the drain to end (``admission_closed``): it has
+        produced no token (an aborted one is reclaimed as always). A remote-KV receive in
+        flight is not held back: it is already admitted (its blocks are allocated and the
+        transfer writes into them), so the drain lets it land; once it has landed it is
+        held back like the rest and starts after the drain."""
+        return (
+            self.admission_closed
+            and seq.status != SequenceStatus.ABORTED
+            and seq.num_tokens == seq.num_prompt_tokens
+            and not self._still_loading(seq)
         )
 
     def has_running_decode(self) -> bool:
@@ -2138,7 +2158,9 @@ class Scheduler:
                 del blocked_since[sid]
         if self.running or self._rejected:
             return True
-        if not self.waiting:
+        if not self.waiting or (
+            self.admission_closed and all(map(self._held_back, self.waiting))
+        ):
             return False
         conn = self.kv_connector
         if conn is not None:
@@ -2153,6 +2175,8 @@ class Scheduler:
         # Phase 2's order: rejection first, then the load, the P/D admission
         # gate and the lookup.
         for seq in self.waiting:
+            if self._held_back(seq):
+                continue
             if seq.status == SequenceStatus.ABORTED:
                 return True  # reclaimed by a pass
             if self._unschedulable_reason(seq) is not None:
@@ -2910,6 +2934,11 @@ class Scheduler:
             # `deallocate` is a no-op for a seq that really held nothing.
             if seq.status == SequenceStatus.ABORTED:
                 self._finish_rejected_waiting(seq)
+                continue
+
+            if self._held_back(seq):
+                prefix_waiters.append(seq)  # keeps its place, bounds nothing
+                early_waiting += 1
                 continue
 
             # Drop seqs the static-capacity check at submit-time flagged as
@@ -5229,6 +5258,8 @@ class Scheduler:
                 or not seq.block_table
                 or seq.id in self._pp_inflight_token_block
                 or not self._is_preemptable(seq)
+                # a drain holds it: not started, nor resolved here
+                or self._held_back(seq)
             ):
                 continue
             index = self.waiting.index(seq)
