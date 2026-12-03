@@ -46,12 +46,8 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
-<<<<<<< ours
 # `CoreManager.drained`: ``action`` "close" admission, "open" it, or just ask; the reply says whether the engine is drained.
 DRAIN_CMD = "drain"
-=======
-# What `CoreManager.pause_generation(mode="wait")` polls: has the engine nothing left to wait for.
-PAUSE_DRAINED_CMD = "pause_drained"
 # Record the CUDA graphs again, in place, in one command.
 RECAPTURE_CMD = "recapture"
 # How long a rank may take to capture before the engine calls it stuck (a collective
@@ -60,7 +56,6 @@ DEFAULT_CAPTURE_TIMEOUT_S = 120.0
 _PREFLIGHT_TIMEOUT_S = 30.0
 # What a peer engine may take beyond the capture's watchdog before it votes.
 _VOTE_MARGIN_S = 30.0
->>>>>>> theirs
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -1087,6 +1082,10 @@ class EngineUtilityHandler:
 
         # 1. Preflight: nothing dropped, no collective yet.
         ready_reason = self._preflight()
+        if ready_reason is None and not self.scheduler.is_finished():
+            # The capture overwrites the buffers a step reads: nothing may be in flight
+            # (a drained engine, or an idle one; requests that have not started wait).
+            ready_reason = "the engine has requests in flight: drain first"
         ready = engine.vote_across_dp(
             int(ready_reason is None), _PREFLIGHT_TIMEOUT_S * 2
         )

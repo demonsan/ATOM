@@ -543,10 +543,9 @@ class EngineCore:
         """Schedule nothing until ``resume_generation``; what runs stays put."""
         self._generation_paused = True
 
-<<<<<<< ours
     def resume_generation(self) -> None:
         self._generation_paused = False
-=======
+
     def vote_across_dp(self, level: int, timeout: float) -> int:
         """The minimum of *level* over the engines of the DP group: one verdict they all
         read (a higher level is better, 0 the worst). A lone engine's is its own. The
@@ -559,11 +558,6 @@ class EngineCore:
         (None: it can)."""
         return None
 
-    def pause_generation(
-        self, deadline: float, mode: str = "keep", pause_id: str | None = None
-    ) -> None:
-        """Hold the engine until ``resume_generation`` (the same id, or none).
->>>>>>> theirs
 
     def begin_drain(self) -> None:
         """Close the scheduler's admission (``CoreManager.drained``): requests that have not
@@ -1643,15 +1637,9 @@ class PrefillEngineCore(EngineCore):
     - Does NOT sample tokens; completed sequences are discarded here.
     """
 
-<<<<<<< ours
-=======
-    def _pause_wait_refusal(self) -> str:
-        return "a prefill instance of a P/D pair cannot pause with mode='wait'"
-
     def _recapture_refusal(self) -> str:
         return "a prefill instance of a P/D pair cannot recapture"
 
->>>>>>> theirs
     def __init__(self, config: Config, input_address: str, output_address: str):
 
         # Force eager mode — no CUDA graph capture on the prefill side.
@@ -1893,15 +1881,9 @@ class DecodeEngineCore(EngineCore):
     - Runs normal CUDA-graph-accelerated decode.
     """
 
-<<<<<<< ours
-=======
-    def _pause_wait_refusal(self) -> str:
-        return "a decode instance of a P/D pair cannot pause with mode='wait'"
-
     def _recapture_refusal(self) -> str:
         return "a decode instance of a P/D pair cannot recapture"
 
->>>>>>> theirs
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment
         self._disagg_p2d_addr = config.disagg_p2d_addr  # PULL: receive PrefillDone

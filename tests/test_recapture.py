@@ -7,6 +7,7 @@ requests run. The runner's method, the engine's utility command, the DP vote, th
 degraded state and the engine class that drives it."""
 
 import datetime
+import contextlib
 import queue
 import types
 from types import SimpleNamespace
@@ -577,12 +578,13 @@ class _Mgr:
         self.replies = replies if replies is not None else [_ok(0), _ok(1)]
         self.fail = fail
 
-    def pause_generation(self, mode, timeout):
-        self.log.append(("pause", mode, timeout))
-        return "p1"
-
-    def resume_generation(self, pause_id, timeout=300.0):
-        self.log.append(("resume", pause_id))
+    @contextlib.contextmanager
+    def drained(self, timeout=300.0):
+        self.log.append(("drain", timeout))
+        try:
+            yield
+        finally:
+            self.log.append(("reopen",))
 
     def broadcast_utility_command_sync(self, cmd, timeout=300.0, **kwargs):
         self.log.append((cmd, kwargs))
@@ -615,9 +617,9 @@ def test_recapture_drains_runs_the_command_in_one_dp_round_and_lifts_its_hold():
     report = _llm(mgr).recapture(drain=True, timeout=30)
 
     assert mgr.log == [
-        ("pause", "wait", 30),
+        ("drain", 30),
         (RECAPTURE_CMD, {"dp_sync": True, "capture_timeout": 120.0}),
-        ("resume", "p1"),
+        ("reopen",),
     ]
     assert report["recaptured"] is True and report["drained"] is True
     assert [e["engine"] for e in report["engines"]] == [0, 1]
@@ -639,7 +641,7 @@ def test_a_refusal_lifts_the_hold_and_raises():
     with pytest.raises(RuntimeError, match="cannot recapture"):
         _llm(mgr).recapture()
 
-    assert mgr.log[-1] == ("resume", "p1")
+    assert mgr.log[-1] == ("reopen",)
 
 
 def test_engines_that_do_not_answer_after_their_watchdogs_are_wedged_and_the_hold_stays():
@@ -649,7 +651,7 @@ def test_engines_that_do_not_answer_after_their_watchdogs_are_wedged_and_the_hol
     report = engine.recapture()
 
     assert report["restart_required"] is True and report["recaptured"] is False
-    assert engine.recapture_wedged and ("resume", "p1") not in mgr.log
+    assert engine.recapture_wedged and ("reopen",) not in mgr.log
 
 
 def test_an_engine_that_is_not_ok_makes_the_report_say_so_and_the_hold_is_lifted():
@@ -663,13 +665,15 @@ def test_an_engine_that_is_not_ok_makes_the_report_say_so_and_the_hold_is_lifted
     assert [e["status"] for e in report["engines"]] == ["ok", "degraded", "failed"]
     assert report["engines"][2]["engine"] == 2
     assert report["phases"]["capture_s"] == 3.5, "a failed engine has no time"
-    assert mgr.log[-1] == ("resume", "p1")
+    assert mgr.log[-1] == ("reopen",)
 
 
 def test_a_drain_that_is_refused_runs_no_command():
     class _Refusing(_Mgr):
-        def pause_generation(self, mode, timeout):
+        @contextlib.contextmanager
+        def drained(self, timeout=300.0):
             raise RuntimeError("the engine is held already")
+            yield
 
     mgr = _Refusing()
 
@@ -736,7 +740,7 @@ def test_the_engine_class_reports_the_restart_the_blocked_runner_needs_and_refus
 
     assert report["recaptured"] is False and report["restart_required"] is True
     assert report["wedged"] is False, "the engines serve (eagerly): the hold is lifted"
-    assert mgr.log[-1] == ("resume", "p1")
+    assert mgr.log[-1] == ("reopen",)
     mgr.log.clear()
     with pytest.raises(RuntimeError, match="restarted"):
         engine.recapture()
