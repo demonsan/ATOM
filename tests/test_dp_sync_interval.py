@@ -118,6 +118,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
             _dp_round_heap=[],
             _dp_round_expired=set(),
             skew=skew.get(rank, 0.0),
+            admission=[],
             _shutting_down=False,
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,

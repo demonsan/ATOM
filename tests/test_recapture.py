@@ -65,6 +65,11 @@ def _running(n):
     return sched, seqs
 
 
+def _idle():
+    """A drained engine's scheduler: nothing running (what `recapture` runs on)."""
+    return Scheduler(MockConfig(num_kvcache_blocks=64))
+
+
 def _engine(scheduler):
     engine = EngineCore.__new__(EngineCore)
     engine.label = "test"
@@ -170,7 +175,7 @@ def test_the_runner_methods_are_the_engines_alone():
 
 
 def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
-    sched, _ = _running(2)
+    sched = _idle()
     engine = _engine(sched)
     runners = _Runners(_rank(capture=2.7), _rank(capture=3.1))
 
@@ -194,7 +199,7 @@ def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(
     monkeypatch,
 ):
     # The capture may have zeroed the KV pool the index says is cached.
-    sched, _ = _running(1)
+    sched = _idle()
     cleared = []
     monkeypatch.setattr(sched.block_manager, "clear_cache", lambda: cleared.append(1))
 
@@ -208,7 +213,7 @@ def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(
 
 
 def test_the_capture_has_a_watchdog_of_its_own():
-    sched, _ = _running(1)
+    sched = _idle()
     runners = _Runners(_rank(), _rank())
 
     _recapture(_engine(sched), runners, capture_timeout=45)
@@ -216,12 +221,12 @@ def test_the_capture_has_a_watchdog_of_its_own():
     assert runners.timeouts["recapture_graphs"] == 45
     # Without one in the request, the default.
     runners = _Runners(_rank(), _rank())
-    _recapture(_engine(_running(1)[0]), runners)
+    _recapture(_engine(_idle()), runners)
     assert runners.timeouts["recapture_graphs"] == DEFAULT_CAPTURE_TIMEOUT_S
 
 
 def test_a_rank_whose_graphs_could_not_be_recorded_degrades_the_whole_engine():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     runners = _Runners(
         _rank(), _rank(graphs="failed", graph_error="RuntimeError('oom')")
@@ -248,7 +253,7 @@ def test_the_engines_vote_before_the_capture_and_after_it_whatever_happened_here
         _Runners(None, None, errors={0: "boom", 1: "boom"}),
         _Runners(_rank(), _rank(), stuck={1}),
     ):
-        sched, _ = _running(1)
+        sched = _idle()
         engine = _engine(sched)
         engine.vote_across_dp = lambda level, timeout, votes=votes: (
             votes.append(level) or level
@@ -261,7 +266,7 @@ def test_the_engines_vote_before_the_capture_and_after_it_whatever_happened_here
 
 
 def test_a_peer_that_failed_makes_this_engine_degrade_with_it():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     runners = _Runners(_rank(), _rank())
     engine.vote_across_dp = lambda level, timeout: 1 if level == 2 else level
@@ -275,7 +280,7 @@ def test_a_peer_that_failed_makes_this_engine_degrade_with_it():
 
 
 def test_a_runner_that_raised_is_reported_and_the_others_are_degraded_too():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     runners = _Runners(_rank(), None, errors={1: "TP rank 1 exploded"})
 
@@ -286,7 +291,7 @@ def test_a_runner_that_raised_is_reported_and_the_others_are_degraded_too():
 
 
 def test_the_engine_remembers_it_is_degraded_for_the_metrics_and_clears_it_on_success():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     handler = _handler(
         engine, _Runners(_rank(), _rank(graph_error="oom", graphs="failed"))
@@ -306,7 +311,7 @@ def test_the_engine_remembers_it_is_degraded_for_the_metrics_and_clears_it_on_su
 
 
 def test_a_rank_that_is_not_ready_stops_the_recapture_before_anything_is_dropped():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     runners = _Runners(_rank(), _rank(), not_ready=(1, "0.10 GiB free"))
 
@@ -319,7 +324,7 @@ def test_a_rank_that_is_not_ready_stops_the_recapture_before_anything_is_dropped
 
 
 def test_a_peer_engine_that_is_not_ready_stops_this_one_too():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     runners = _Runners(_rank(), _rank())
     engine.vote_across_dp = lambda level, timeout: 0  # a peer's preflight failed
@@ -331,7 +336,7 @@ def test_a_peer_engine_that_is_not_ready_stops_this_one_too():
 
 
 def test_the_preflight_is_voted_on_a_cpu_group_before_the_capture_starts():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     order = []
     runners = _Runners(_rank(), _rank())
@@ -357,7 +362,7 @@ def test_the_preflight_is_voted_on_a_cpu_group_before_the_capture_starts():
 
 
 def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_once():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     out = queue.Queue()
     handler = EngineUtilityHandler(
@@ -382,7 +387,7 @@ def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_on
 
 
 def test_a_peer_that_wedged_wedges_this_engine_too():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     runners = _Runners(_rank(), _rank())
     engine.vote_across_dp = lambda level, timeout: 0 if level == 2 else level
@@ -395,7 +400,7 @@ def test_a_peer_that_wedged_wedges_this_engine_too():
 
 
 def test_a_wedged_engine_refuses_every_later_recapture():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     handler = _handler(engine, _Runners(_rank(), _rank()))
     handler.wedged = "engine 0: timed out"
@@ -706,7 +711,7 @@ def test_a_failed_recapture_that_leaves_the_all_reduce_buffers_unequal_cannot_be
 
 
 def test_an_engine_whose_runner_cannot_capture_again_refuses_every_later_recapture():
-    sched, _ = _running(1)
+    sched = _idle()
     engine = _engine(sched)
     blocked = _rank(
         graphs="failed",
@@ -745,3 +750,18 @@ def test_the_engine_class_reports_the_restart_the_blocked_runner_needs_and_refus
     with pytest.raises(RuntimeError, match="restarted"):
         engine.recapture()
     assert mgr.log == [], "nothing was sent"
+
+
+def test_an_engine_with_requests_in_flight_refuses_and_so_does_the_group():
+    busy, _ = _running(2)
+    engine = _engine(busy)
+    runners = _Runners(_rank(), _rank())
+    votes = []
+    engine.vote_across_dp = lambda level, timeout: votes.append(level) or level
+
+    reply = _recapture(engine, runners)
+
+    assert reply["result"]["status"] == "refused"
+    assert "in flight" in reply["result"]["error"] and "drain" in reply["result"]["error"]
+    assert runners.asked == ["recapture_preflight"], "nothing was captured or dropped"
+    assert votes == [0], "the refusal is voted, so a peer does not wait in the capture"
