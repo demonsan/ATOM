@@ -190,16 +190,14 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
             for command in e.pending:
                 if callable(command):
                     command(e)
+                elif command[0] == "dp_call":
+                    e.defer_to_dp_round("resume_memory", command[1])
+                    e.events.append(
+                        ("dp_call_queued", e.tick + 1, command[1]["dp_seq"])
+                    )
+                    continue
                 else:
                     setattr(e, *command)
-
-
-            for attr, value in e.pending:
-                if attr == "dp_call":
-                    e.defer_to_dp_round("resume_memory", value)
-                    e.events.append(("dp_call_queued", e.tick + 1, value["dp_seq"]))
-                    continue
-                setattr(e, attr, value)
                 e.events.append(("utility", e.tick + 1))
             e.pending.clear()
 
