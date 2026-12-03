@@ -1179,6 +1179,13 @@ class DPEngineCoreProc(EngineCore):
         self._dp_group_hidden_work = False
         # Reduced by `_sync_dp_state`: some rank of the group has a running decode.
         self.dp_group_decoding = False
+        # The one `dp_sync` utility command this engine holds, as (id, cmd, args), until
+        # every rank of the group holds it (`_sync_dp_state`); `_dp_command_due`: the
+        # last sync says every rank does, so all run it now. `_dp_expired_id`: the last
+        # command the group found past its deadline (a late copy of it is dropped).
+        self._dp_slot: tuple[int, str, dict] | None = None
+        self._dp_command_due = False
+        self._dp_expired_id = 0
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
         """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
@@ -1295,6 +1302,12 @@ class DPEngineCoreProc(EngineCore):
                     )
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
+                    if self._dp_command_due:
+                        # Every rank holds this command: all run it now, paired, held
+                        # or not, as a command that is not a KV change or a weight sync.
+                        _, cmd, args = self._dp_slot
+                        self._dp_slot = None
+                        self.utility_handler._execute_utility_command(cmd, args)
                 else:
                     # The last sync found unfinished work in the group: stay
                     # paired, including a dummy on ranks with no local work.
@@ -1430,13 +1443,23 @@ class DPEngineCoreProc(EngineCore):
         this rank has a running decode (`Scheduler.has_running_decode`), into
         `dp_group_decoding`: some rank of the group decodes, so anything that
         delays this rank's next forward delays those decodes at the collective
-        too (a step hook reads it). Kept until the next sync."""
+        too (a step hook reads it). Kept until the next sync.
+
+        The held `dp_sync` command rides the same all-reduce as ``(lacks, id, -id,
+        expired)``: it is due (`_dp_command_due`) when no rank lacks one and the largest
+        id is the smallest, i.e. every rank holds the same command. ``expired`` is the
+        id of a command past its deadline on this rank's clock; the reduced value is the
+        group's verdict, read alike by every rank, so the command fails on all of them
+        and runs on none."""
         local_decoding = self.scheduler.has_running_decode()
         self._dp_group_hidden_work = local_hidden
         self.dp_group_decoding = local_decoding
+        self._dp_command_due = False
         if self._shutting_down:
             return local_has_unfinished, True, local_held
 
+        slot = self._dp_slot
+        dp_id = slot[0] if slot else 0
         try:
             state_tensor = torch.tensor(
                 [
@@ -1445,6 +1468,10 @@ class DPEngineCoreProc(EngineCore):
                     int(local_held),
                     int(local_hidden),
                     int(local_decoding),
+                    int(slot is None),
+                    dp_id,
+                    -dp_id,
+                    dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
                 ],
                 dtype=torch.int64,
                 device="cpu",
@@ -1452,10 +1479,39 @@ class DPEngineCoreProc(EngineCore):
             torch.distributed.all_reduce(
                 state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
             )
-            # One decode for the five flags.
-            unfinished, shutdown, held, hidden, decoding = state_tensor.tolist()
+            # One decode for the flags and the dp_sync command.
+            (
+                unfinished,
+                shutdown,
+                held,
+                hidden,
+                decoding,
+                lacks,
+                head,
+                neg_head,
+                expired,
+            ) = state_tensor.tolist()
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
+            if expired:
+                self._dp_expired_id = expired
+                if dp_id == expired:
+                    self._dp_slot = None
+                    error = TimeoutError(
+                        "the DP engines did not all have the dp_sync command by its "
+                        "deadline; none of them ran it"
+                    )
+                    self.output_queue.put_nowait(
+                        (
+                            "UTILITY_RESPONSE",
+                            {
+                                **EngineUtilityHandler._error_reply(slot[1], error),
+                                "request_id": slot[2]["request_id"],
+                            },
+                        )
+                    )
+            else:
+                self._dp_command_due = not lacks and head == -neg_head
             return unfinished == 1, shutdown == 1, held == 1
         except RuntimeError as e:
             logger.warning(f"{self.label}: _sync_dp_state failed: {e}")
