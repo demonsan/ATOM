@@ -4526,11 +4526,21 @@ class ModelRunner:
         """
         started = time.perf_counter()
         if self.enforce_eager:
-            return {"status": "ok", "graphs": "eager", "capture_s": 0.0, "error": None}
+            return {
+                "status": "ok",
+                "graphs": "eager",
+                "capture_s": 0.0,
+                "error": None,
+                "ca_recoverable": True,
+            }
         # The graphs sit in more than one store (token, request and draft graphs):
         # the one function that releases them all is the sleep path's.
         from atom.rollout.memory_manager import release_cudagraphs
 
+        try:  # undoes the dropped graphs' custom all-reduce registrations (aiter #9134)
+            from aiter.dist.parallel_state import release_graph_buffers
+        except ImportError:  # an aiter without it: they stay until the process ends
+            release_graph_buffers = None
         self.capture_failure = error = None
         self.capture_group = (
             world.cpu_group if (world := get_world_group()).world_size > 1 else None
@@ -4547,6 +4557,8 @@ class ModelRunner:
             try:
                 torch.cuda.synchronize()
                 release_cudagraphs(self)
+                if release_graph_buffers is not None:
+                    release_graph_buffers()
                 torch.cuda.empty_cache()  # the graph pool goes back before the next one
                 self.graphs_failed = None
             except Exception as exc:  # noqa: BLE001 - told at the capture's first vote
@@ -4564,6 +4576,8 @@ class ModelRunner:
             # Every rank got here: whatever was recorded goes, a partial set is none.
             self.graphs_failed = repr(error)
             release_cudagraphs(self)
+            if release_graph_buffers is not None:
+                release_graph_buffers()
             self.req_graph = None
         return {
             "status": "ok" if error is None else "failed" if dropped else "refused",
@@ -4572,6 +4586,8 @@ class ModelRunner:
             ),
             "capture_s": time.perf_counter() - started,
             "error": None if error is None else repr(error),
+            # a capture that left the all-reduce's graph buffers unequal can be redone
+            "ca_recoverable": release_graph_buffers is not None,
         }
 
     @torch.inference_mode()
