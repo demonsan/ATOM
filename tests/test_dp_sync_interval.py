@@ -51,13 +51,15 @@ class _Group:
         return [max(column) for column in zip(*(x[2] for x in entries))]
 
 
-def _loop_methods(scope):
+UTILITY_SOURCE = SOURCE.with_name("engine_utility.py")
+
+
+def _class_methods(scope, class_name, names, source=SOURCE):
     cls = next(
         node
-        for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
+        for node in ast.parse(source.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
     )
-    names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state"}
     methods = [
         node
         for node in cls.body
@@ -69,8 +71,28 @@ def _loop_methods(scope):
     return {name: scope[name] for name in names}
 
 
+def _loop_methods(scope):
+    return _class_methods(
+        scope,
+        "DPEngineCoreProc",
+        {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state"},
+    )
+
+
+def _drain_methods(scope):
+    """The repository's own drain: ``EngineCore.begin_drain`` and the reply of ``EngineUtilityHandler`` to ``DRAIN_CMD``."""
+    scope["DRAIN_CMD"] = "drain"
+    methods = _class_methods(scope, "EngineCore", {"begin_drain"})
+    handler = _class_methods(
+        scope, "EngineUtilityHandler", {"_handle_drain"}, UTILITY_SOURCE
+    )
+    return {**methods, "_handle_drain": handler["_handle_drain"]}
+
+
 def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
-    """A command enters on its specified round and is consumed on a sync round."""
+    """A command enters on its specified round and is consumed on a sync round: ``(attr, value)`` sets an
+    attribute of the engine, a callable is run with the engine (a command that reaches the real handlers).
+    """
     group = _Group(len(intervals))
     engines, failures = [], []
     commands = commands or {}
@@ -87,6 +109,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
+            admission=[],
             label=f"rank-{rank}",
             dp_group=group,
             utility_queue=None,
@@ -126,9 +149,19 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
+            # the P/D instance classes ``EngineCore.begin_drain`` refuses: none here
+            "PrefillEngineCore": type("PrefillEngineCore", (), {}),
+            "DecodeEngineCore": type("DecodeEngineCore", (), {}),
         }
-        for name, method in _loop_methods(scope).items():
+        for name, method in {**_loop_methods(scope), **_drain_methods(scope)}.items():
             setattr(engine, name, method.__get__(engine))
+        # what the manager's command does on this rank: the handler's reply to ``{"action": action}``
+        engine.drain = lambda action=None, e=engine: e._handle_drain({"action": action})
+        engine.output_queue = SimpleNamespace(put_nowait=lambda reply: None)
+        engine.engine = engine
+        engine._is_engine_held = lambda e=engine: bool(
+            e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
+        )
 
         def pull(e=engine):
             if (e.rank, e.tick) in commands:
@@ -136,8 +169,11 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             return e.tick >= shutdown_at
 
         def process_queue(_queue, _engine, e=engine):
-            for attr, value in e.pending:
-                setattr(e, attr, value)
+            for command in e.pending:
+                if callable(command):
+                    command(e)
+                else:
+                    setattr(e, *command)
                 e.events.append(("utility", e.tick + 1))
             e.pending.clear()
 
@@ -166,6 +202,8 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         engine.scheduler = SimpleNamespace(
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
             is_finished=lambda e=engine: not work(e.rank, e.tick),
+            close_admission=lambda e=engine: e.admission.append("close"),
+            open_admission=lambda e=engine: e.admission.append("open"),
             has_running_decode=lambda: False,
             engine_stats=SimpleNamespace(
                 note_busy=lambda now: None,
@@ -299,3 +337,54 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
     assert all(
         kind not in ("bounds", "forward") for e in engines for kind, _ in e.events
     )
+
+
+@pytest.mark.parametrize("interval", [1, 8])
+def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
+    interval,
+):
+    """A drain that reaches every rank through the loop's command gate (the repository's own ``begin_drain`` and
+    drain reply run on each rank) closes the scheduler's admission and holds no engine, so the loop is the one it
+    always was: a rank that drained early (its ``is_finished`` is what the manager's poll reads) takes dummy steps
+    while a peer still finishes, every rank steps in lockstep until the last one is done, and the end of the scope
+    reopens admission."""
+    busy_until = (10, 3, 0, 0)
+    drained_at = {}
+    probes = {}
+
+    def work(rank, tick):
+        busy = tick < busy_until[rank]
+        if not busy:
+            drained_at.setdefault(rank, tick)
+        return busy
+
+    def close(e):
+        probes[e.rank] = (e.tick, e.drain("close")["drained"])
+
+    def reopen(e):
+        e.drain("open")
+
+    commands = {}
+    for rank in range(4):
+        commands[rank, 1] = close
+        commands[rank, 12] = reopen
+    engines, failures = _run([interval] * 4, work, commands)
+
+    assert not failures
+    assert all(
+        e.admission == ["close", "open"] for e in engines
+    ), "closed, then reopened"
+    assert all(
+        sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
+    ), "both commands went through the gate"
+    assert all(
+        drained == (tick >= busy_until[rank])
+        for rank, (tick, drained) in probes.items()
+    ), probes
+    assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
+    steps = [
+        [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
+    ]
+    assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
+    assert any(kind == "dummy" for kind, _ in engines[1].events)
+    assert not any(e._generation_paused for e in engines), "no rank was held"

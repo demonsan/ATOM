@@ -60,6 +60,7 @@ from atom.model_engine.dp_routing.topology import (
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
+    DRAIN_CMD,
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
@@ -367,6 +368,7 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
+        self._draining = False  # inside `drained()`
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -2384,6 +2386,34 @@ class CoreManager:
             with self._weight_sync_lock:
                 return self._sync_weight_update(cmd, timeout, owns_sync, kwargs)
         return self._broadcast_and_wait(cmd, timeout, **kwargs)
+
+    @contextmanager
+    def drained(self, timeout: float = 300.0):
+        """Run the body with every engine drained: the running requests have finished and the
+        ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
+        exception. Raises ``TimeoutError`` at *timeout* (admission reopened), ``RuntimeError``
+        when a drain is active or an engine cannot (held, P/D, pipeline parallelism)."""
+        if self._draining:
+            raise RuntimeError(f"{self.label}: a drain is already active")
+        self._draining = True
+        deadline, action = time.monotonic() + timeout, "close"  # then just ask
+        try:
+            while not all(
+                r["drained"]
+                for r in self.broadcast_utility_command_sync(
+                    DRAIN_CMD, max(deadline - time.monotonic(), 0.01), action=action
+                )
+            ):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"{self.label}: the running requests did not finish"
+                    )
+                action = None
+                time.sleep(0.05)
+            yield
+        finally:
+            self._draining = False
+            self.broadcast_utility_command_sync(DRAIN_CMD, action="open")
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any

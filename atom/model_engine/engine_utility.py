@@ -46,6 +46,8 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
+# `CoreManager.drained`: ``action`` "close" admission, "open" it, or just ask; the reply says whether the engine is drained.
+DRAIN_CMD = "drain"
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -215,6 +217,7 @@ class EngineUtilityHandler:
         COLLECTIVE_RPC_CMD: "_handle_collective_rpc",
         PAUSE_GENERATION_CMD: "_handle_pause_generation",
         RESUME_GENERATION_CMD: "_handle_resume_generation",
+        DRAIN_CMD: "_handle_drain",
     }
 
     def __init__(
@@ -1021,6 +1024,22 @@ class EngineUtilityHandler:
         self.engine.resume_generation()
         reply = {"cmd": RESUME_GENERATION_CMD}
         logger.info(f"{self.label}: generation resumed")
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_drain(self, args: dict) -> dict:
+        engine, action = self.engine, args.get("action")
+        try:
+            if action == "close":
+                engine.begin_drain()
+            elif action == "open":
+                engine.scheduler.open_admission()
+            drained = (
+                engine.scheduler.is_finished() and not engine.has_pending_kv_work()
+            )
+            reply = {"cmd": DRAIN_CMD, "drained": drained}
+        except RuntimeError as exc:
+            reply = self._error_reply(DRAIN_CMD, exc)
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
