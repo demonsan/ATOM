@@ -359,7 +359,8 @@ class LLMEngine:
                 # The engines are stuck inside the capture: leaving the scope would reopen
                 # admission on them. It is not left: the hold stays and the process is
                 # restarted.
-                scope.pop_all()
+                # Kept, not dropped: dropping a scope closes the generator behind it.
+                self._wedged_scope = scope.pop_all()
                 logger.error(
                     "recapture wedged the engines: the hold is not lifted, restart required"
                 )
