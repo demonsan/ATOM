@@ -178,6 +178,12 @@ Checked on Qwen3-14B, Qwen3.5-35B-A3B and DeepSeek-V4.1-Flash (with DSpark, DP a
 |----------|------|---------|-------------|
 | **ATOM_USE_CUSTOM_ALL_GATHER** | bool | 1 (true) | Only the exact value `1` enables this switch. It controls custom all-gather for embedding / LM heads (`embed_head.py`), DeepSeek V4.1 DSpark (`deepseek_v41/dspark.py`), and attention head exchange (`sp_attention.py`). Disabling it selects all-to-all for indexer CP's collective exchange (`indexer_cp.py`) and disables V4.1 mono token parallelism (`deepseek_v41/mono/runner.py`). The direct custom-all-gather callers in embedding / LM heads and DSpark require an enabled custom communicator; they do not use the Qwen SP eligibility checks or fallback. For Qwen3.8-Flash-Next SP's ordinary (non-SDMA) collectives, this switch also controls custom reduce-scatter: disabling it, an unavailable or disabled custom communicator, or a tensor rejected by aiter's eligibility query (including `AITER_CUSTOM_AG_MAX_SIZE` / `AITER_CUSTOM_RS_MAX_SIZE`) selects the TP group's direct NCCL path. Reduce-scatter eligibility includes padded rows. SDMA transfers remain controlled by `ATOM_QWEN4_EXP_SP_SDMA`. This switch does not disable Qwen sequence parallelism; use `ATOM_QWEN4_EXP_SP_MIN_TOKENS=0` for that. |
 
+## Extensions
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_EXTENSIONS** | str | unset (none) | Allow-list of extensions (entry point group `atom.extensions`) the model runners load, comma-separated and loaded in that order; `*` or `all` loads every installed one. Unset or empty loads nothing. A name that is not installed refuses the start (`ATOM_EXTENSIONS=0` is the extension "0", not "off": unlike aiter's `AITER_PLUGINS`). See [extensions.md](extensions.md). |
+
 ## Kernel / backend selection
 
 | Variable | Type | Default | Description |
