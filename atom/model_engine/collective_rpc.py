@@ -66,6 +66,7 @@ UTILITY_MANAGED_RUNNER_METHODS = frozenset(
         "release_memory",
         "resume_memory",
         "clear_kv_cache",
+        "recapture_graphs",
     }
 )
 
@@ -173,6 +174,9 @@ class RpcResult:
     # WeightReloadRefused, or was never sent. Carried apart from *error*,
     # whose text is free.
     refused_before_writing: bool = False
+    # The rank did not answer within its deadline (it may be stuck in a collective):
+    # not that it answered with a failure.
+    timed_out: bool = False
 
     @property
     def ok(self) -> bool:
