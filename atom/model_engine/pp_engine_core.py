@@ -130,6 +130,9 @@ class PPEngineCoreProc(EngineCore):
     def begin_drain(self) -> None:
         raise RuntimeError("pipeline parallelism cannot drain")
 
+    def _recapture_refusal(self) -> str:
+        return "pipeline parallelism cannot recapture"
+
     def pause_generation(self, deadline: float) -> None:
         """On the head, schedule nothing more and retire what is in flight.
 
