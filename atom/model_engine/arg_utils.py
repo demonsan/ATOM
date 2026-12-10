@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass, fields
 
 from atom import LLMEngine
+from atom.aiter_provider import normalize_provider_names
 from atom.config import (
     CompilationConfig,
     CUDAGraphMode,
@@ -14,10 +15,12 @@ from atom.config import (
     DSparkConfig,
     EPLBConfig,
     ParallelConfig,
+    QSAIndexScorerConfig,
     SpeculativeConfig,
 )
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.model_engine.engine_core_mgr import DP_LB_DEFAULT, DP_LB_STRATEGIES
+from atom.model_engine.prefill_delayer import PREFILL_ADMIT_POLICIES
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -122,6 +125,7 @@ class EngineArgs:
     decode_context_parallel_size: int = 1
     pipeline_parallel_size: int = 1
     prefill_context_parallel_size: int = 1
+    sequence_parallel_size: int = 1
     data_parallel_size: int = 1
     data_parallel_size_local: int | None = None
     data_parallel_rank: int = 0
@@ -145,6 +149,7 @@ class EngineArgs:
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
     enable_request_context_metrics: bool = False
+    sampler_independent_noise: bool = False
     throughput_log_interval: float = 10.0
     throughput_log_interval_steps: int = 0
     cache_hit_rate_window: int = 1000
@@ -154,6 +159,7 @@ class EngineArgs:
     dynamic_chunking_smooth_factor: float | None = None
     dynamic_chunking_min_chunk_size: int = 4096
     scheduler_delay_factor: float = 0.0
+    prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
     gpu_memory_utilization: float = 0.9
     cudagraph_capture_sizes: str = "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"
@@ -185,6 +191,8 @@ class EngineArgs:
     eplb_enable: bool = False
     eplb_config: dict | None = None
     dcp_config: dict | None = None
+    aiter_provider_enable: str = ""
+    qsa_index_scorer_capture: str = ""
 
     @staticmethod
     def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -227,6 +235,17 @@ class EngineArgs:
             default=1,
             help="Prefill context parallel size. Independent dimension "
             "(world = tp x pcp); splits the sequence during prefill.",
+        )
+        parser.add_argument(
+            "--sequence-parallel-size",
+            "-sp",
+            type=int,
+            default=1,
+            help="Ulysses sequence parallel size. Shards tokens across the "
+            "group and trades sequence for heads around attention via "
+            "all-to-all. Requires --tensor-parallel-size 1 and DP1/PP1; "
+            "refuses EP, TBO, speculative decoding, KV transfer and image "
+            "input. Attention heads must divide across the ranks.",
         )
         parser.add_argument(
             "--data-parallel-size",
@@ -425,7 +444,8 @@ class EngineArgs:
             default="standard",
             choices=["standard", "mega"],
             help="MoE implementation. 'standard' uses the existing "
-            "prepare/GEMM/finalize path; 'mega' uses fused FlyDSL MegaMoE.",
+            "prepare/GEMM/finalize path; 'mega' uses fused FlyDSL MegaMoE, "
+            "or AITER MegaMoeTP under --sequence-parallel-size.",
         )
         parser.add_argument(
             "--method",
@@ -582,6 +602,24 @@ class EngineArgs:
             "diagnostic captures. Aggregate metrics are unaffected.",
         )
         parser.add_argument(
+            "--sampler-independent-noise",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Draw fresh per-row exponential noise for unfiltered "
+            "temperature sampling instead of broadcasting one row across the "
+            "batch, so ordinary n=1 stochastic requests are sampled "
+            "independently, not only fan-out siblings (n>1) and speculative "
+            "verification. Off by default; enabling it allocates a "
+            "(num_tokens, vocab_size) float32 noise tensor per sampler call "
+            "and changes the RNG stream, so identical seeds no longer "
+            "reproduce the default tokens. The top-k/top-p path already "
+            "draws per-row noise, so the option is inert there by design; "
+            "greedy rows never draw noise. Native ATOM "
+            "engine only (vLLM/SGLang plugin paths are unaffected). "
+            "Use --no-sampler-independent-noise to state the default "
+            "explicitly.",
+        )
+        parser.add_argument(
             "--enable-log-stats",
             action=argparse.BooleanOptionalAction,
             default=True,
@@ -683,6 +721,17 @@ class EngineArgs:
             default=0.0,
             help="Apply a delay (of delay factor multiplied by previous"
             "prompt latency) before scheduling next prompt.",
+        )
+        parser.add_argument(
+            "--prefill-admit-policy",
+            choices=list(PREFILL_ADMIT_POLICIES),
+            default="interval",
+            help="When the prefill delayer admits new prefills. 'interval' "
+            "(default) keeps ATOM_PREFILL_DECODE_INTERVAL and the coalescer. "
+            "'adaptive' fires once the held requests' accumulated cost reaches "
+            "the fixed prefill cost times the decode batch, fitted from measured "
+            "step times; on DP=1, PP=1 it enables the delayer as a positive "
+            "interval does.",
         )
         parser.add_argument(
             "--mark-trace",
@@ -828,6 +877,37 @@ class EngineArgs:
                 """"biased"}'"""
             ),
         )
+        provider_group = parser.add_argument_group("aiter kernel providers")
+        provider_group.add_argument(
+            "--aiter-provider-enable",
+            type=str,
+            default="",
+            help=(
+                "Comma-separated out-of-tree aiter kernel providers to enable "
+                "(aiter.plugin.configure(enable=[...]), preference order), e.g. "
+                "qsa-index-scorer-provider. Default empty = OFF (nothing "
+                "imported; aiter's routed ops run native). When absent, "
+                "$ATOM_AITER_PROVIDER_ENABLE is used. A provider declaring "
+                "qsa_paged_mqa_logits also moves the Qwen QSA indexer onto "
+                "aiter.ops.qsa.qsa_paged_mqa_logits. See docs/qsa_index_scorer.md."
+            ),
+        )
+        qsa_group = parser.add_argument_group("QSA index scorer options")
+        qsa_group.add_argument(
+            "--qsa-index-scorer-capture",
+            type=str,
+            default="",
+            help=(
+                "Debug/coverage: write every QSA index scorer call class "
+                "(shapes, dtypes, strides, buckets, cache layouts, rank, and "
+                "aiter.ops.qsa.explain()'s path) to this JSON path "
+                "({rank}/{pid} placeholders allowed) for the coverage matrix "
+                "and aiter gen_profile --plan-file, and log per-path call "
+                "counts at exit. Off by default (no wrapper installed). "
+                "Without an enabled provider for qsa_paged_mqa_logits it "
+                "observes ATOM's own scorer."
+            ),
+        )
 
         return parser
 
@@ -926,6 +1006,17 @@ class EngineArgs:
         # --dcp-config (JSON dict) → DCPConfig object, passed through as
         # Config.dcp_config.
         kwargs["dcp_config"] = DCPConfig.from_dict(kwargs.pop("dcp_config"))
+        # --qsa-index-scorer-capture → QSAIndexScorerConfig (default OFF).
+        kwargs["qsa_index_scorer"] = QSAIndexScorerConfig.from_dict(
+            {"capture": kwargs.pop("qsa_index_scorer_capture", "")}
+        )
+        # --aiter-provider-enable → Config.aiter_provider_enable (tuple, default
+        # OFF). An absent flag takes the operator override
+        # ATOM_AITER_PROVIDER_ENABLE, read once here.
+        providers = (kwargs.pop("aiter_provider_enable", "") or "").strip()
+        kwargs["aiter_provider_enable"] = normalize_provider_names(
+            providers or envs.ATOM_AITER_PROVIDER_ENABLE
+        )
 
         # DP topology -> ParallelConfig. `data_parallel_size` stays in kwargs
         # too: LLMEngine still reads the loose kwarg on the legacy path.
